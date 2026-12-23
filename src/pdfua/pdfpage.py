@@ -7,6 +7,7 @@ rotated) page, y growing downward, the way the page is seen and rendered for the
 from __future__ import annotations
 
 import ctypes
+import re
 import io
 from dataclasses import dataclass
 
@@ -226,6 +227,25 @@ class Page:
                 out.append(("\n" if key is not None and k != key else (" " if out else "")) + w[4])
                 key = k
         return "".join(out)
+
+    def styled_words(self):
+        """[(word, print height, bold, x, y)], x and y at the middle of the word."""
+        out, buf = [], []
+
+        def flush():
+            if buf:
+                rs = [r for _, r, _ in buf]
+                bold = re.search(r"bold|black|heavy|demi", buf[0][2], re.I) is not None
+                out.append(("".join(c for c, _, _ in buf), round(max(r.height for r in rs)), bold,
+                            (rs[0].x0 + rs[-1].x1) / 2, sum(r.y0 + r.y1 for r in rs) / 2 / len(rs)))
+                buf.clear()
+        for ch, r, f, _m, _g in self.chars():
+            if ch.isspace() or ch == "\x00":
+                flush()
+            else:
+                buf.append((ch, r, f))
+        flush()
+        return out
 
     def spans(self):
         """[(font, text)] runs of one font within a line, for per-font checks."""

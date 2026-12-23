@@ -25,11 +25,12 @@ import threading
 from pathlib import Path
 
 from . import pdfpage
+from .bookmarks import add_bookmarks
 from .pdfpage import Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import post
+from . import headings, post
 
 FONT = next((p for p in [Path.home() / "Library/Fonts/LiberationSans-Regular.ttf",
                          Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -46,7 +47,7 @@ CLIP = {"W", "W*"}
 
 
 # ---------------------------------------------------------------- loading
-def load_pages(pdf: Path, runs: Path, n: int):
+def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True):
     pages = []
     for i in range(n):
         f = runs / f"{pdf.stem}_p{i + 1}.json"
@@ -62,6 +63,7 @@ def load_pages(pdf: Path, runs: Path, n: int):
     unhide_unrepeated_headers(pages)
     footnotes(pages)
     post.label_then_title(pages)  # after footnotes: a footnote between label and title is a Note by now
+    load_pages.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
     return pages
 
 
@@ -1147,7 +1149,7 @@ def _formula_alts(path):
 CONT_NOTE = re.compile(r"\W*(cont(inue)?['’]?d|continued|continues)\b", re.I)  # "(cont'd next page)", "Continued"
 
 
-def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None):
+def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=None):
     root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
     doc_el = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, P=root, K=Array()))
     root.K = Array([doc_el])
@@ -1168,6 +1170,7 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None):
     page_headings, recent_headings = set(), []
     last_table = {}  # page -> (page, Table element, columns, its header row text) of its last table
     last_h = 0
+    heading_at = {}  # heading element -> (text, page index, where its first line sits)
     # headings that never use H1 (a document whose top sections are H2) are shifted up as a whole,
     # so siblings stay siblings: H2 H2 H2 becomes H1 H1 H1, not H1 H2 H2
     hl = [int(str(e.get("role"))[1]) for els in pages for e in els
@@ -1244,6 +1247,7 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None):
                     lv = min(int(role[1]) - h_shift, last_h + 1)  # PDF/UA 7.4.2: no skipped heading levels
                     last_h = lv
                     target = elem(f"H{lv}", doc_el)
+                    heading_at[target.objgen] = (text_of(e) or "", pno, min(((r[3], r[2]) for r in mcids if r[0] == i and len(r) > 3), default=None))
                 elif role == "Note":
                     target = elem("Note", doc_el)
                     target.ID = String(f"note-{pno + 1}-{i + 1}")  # PDF/UA 7.9: a Note has an ID
@@ -1332,11 +1336,18 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None):
     prune(doc_el)
     # re-clamp heading levels after pruning (PDF/UA 7.4.2: the first heading is H1, no skips)
     last = 0
+    marks = []
     for k in doc_el.K:
         if isinstance(k, pikepdf.Dictionary) and str(k.get("/S", "")) in ("/H1", "/H2", "/H3", "/H4", "/H5", "/H6"):
             lv = min(int(str(k.S)[2]), last + 1)
             k.S = Name(f"/H{lv}")
             last = lv
+            text, page, at = heading_at[k.objgen]
+            top = None
+            if at and fpages:  # from the page as displayed to the PDF's own coordinates, a little above the line
+                top = round((Point(at[1], max(0, at[0] - 24)) * fpages[page].matrix.inverse()).y, 1)
+            marks.append((lv, text, page, top))
+    build_tree.bookmarks = add_bookmarks(pdf, marks)
 
     nums = Array()
     ptree = []
@@ -1897,6 +1908,7 @@ def _run_open(a, opened):
     rdoc = pdfpage.open_pdf(rep)
     opened.append(rdoc)
     pages = load_pages(src, Path(a.runs), len(rdoc))
+    headings_changed = load_pages.headings_changed
     definition_lists(pages, rdoc)
     replaced = []
     tmp = Path(a.out).with_suffix(".stage1.pdf")
@@ -1946,7 +1958,9 @@ def _run_open(a, opened):
         own = str(pdf.Root.get("/Lang", "") or "").strip()
         lang = own or detect_lang(" ".join(text_of(e) for els in pages for e in els))
     stats["lang"] = lang
-    build_tree(pdf, pages, per_page, title, lang, annot_labels(pdf, fdoc_pages_rects))
+    stats["headings_changed"] = headings_changed
+    build_tree(pdf, pages, per_page, title, lang, annot_labels(pdf, fdoc_pages_rects), fdoc_pages_rects)
+    stats["bookmarks_added"] = build_tree.bookmarks
     stats["checkmarks_redrawn"] = redraw_dingbat_checks(pdf)
     hints = infer_codes(fdoc_pages_rects, pages, unresolved_codes(pdf))
     stats["tounicode_completed"] = complete_tounicode(pdf, hints) + complete_tounicode_cid(pdf)

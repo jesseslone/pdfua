@@ -8,7 +8,7 @@ The ADA Title II web rule's compliance dates are April 26, 2027 for public entit
 
 pdfua is not a substitute for authoring documents with PDF/UA in mind from the start; it is mainly for recovering legacy documents that have not been rewritten. It is also useful for archives, where you keep older files as historical reference and label them as not current documentation.
 
-What it does: takes born-digital, scanned or mixed PDFs and writes tagged copies with a full structure tree (headings, lists, tables with header cells, figures with alt text, footnotes, running headers and footers as artifacts), document language and title, embedded fonts, and PDF/UA identification, then validates each with [veraPDF](https://verapdf.org/). The original pages are kept as they are: tags are added to the existing content, so nothing is re-typeset.
+What it does: takes born-digital, scanned or mixed PDFs and writes tagged copies with a full structure tree (headings, lists, tables with header cells, figures with alt text, footnotes, running headers and footers as artifacts), bookmarks made from the headings when a file has none, document language and title, embedded fonts, and PDF/UA identification, then validates each with [veraPDF](https://verapdf.org/). The original pages are kept as they are: tags are added to the existing content, so nothing is re-typeset.
 
 - **No commercial services.** Any vision-language model behind an OpenAI-compatible API works
   (on your own hardware or hosted).
@@ -43,7 +43,9 @@ alt text, artifacts). Everything after that is deterministic code: the model's t
 word by word with the text already in the PDF, each piece of page content is marked and attached
 to its element, and the structure tree is written. Scanned pages get an invisible text layer from
 the model's reading; a scan's existing OCR layer is replaced when it disagrees with what the page
-shows.
+shows. In documents of five or more pages, one more call, text only, looks at all the headings
+together and makes their levels consistent. The headings then become bookmarks, unless the file
+already has its own.
 
 The model's readings are saved per page as they arrive, so an interrupted run resumes where it
 stopped, and re-tagging after a code change costs no model calls.

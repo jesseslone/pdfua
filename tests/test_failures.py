@@ -240,3 +240,36 @@ def test_a_short_hidden_sentence_is_listed(tmp_path, model):
         {"role": "Artifact", "kind": "other", "text": LINES[2], "bbox": [100, 130, 900, 155]}]})
     st = jobs.process(make_pdf(tmp_path / "a.pdf"), tmp_path / "out")
     assert any("penalty is 500 dollars" in n for n in st["notes"])
+
+
+def _marks(path):
+    with pikepdf.open(path) as p, p.open_outline() as o:
+        def walk(items):
+            return [(i.title, walk(i.children)) for i in items]
+        return walk(o.root)
+
+
+def test_bookmarks_follow_the_headings(tmp_path, model):
+    def page(i):
+        els = [{"role": "H1", "text": LINES[0], "bbox": [100, 80, 900, 105]}] if i == 1 else \
+              [{"role": "H2", "text": LINES[0], "bbox": [100, 80, 900, 105]}]
+        return json.dumps({"elements": els + [
+            {"role": "H3" if i == 2 else "P", "text": LINES[1], "bbox": [100, 105, 900, 130]},
+            {"role": "P", "text": LINES[2], "bbox": [100, 130, 900, 155]}]})
+    model.reply = page
+    src = make_pdf(tmp_path / "a.pdf", pages=2)
+    st = jobs.process(src, tmp_path / "out")
+    assert _marks(st["dest"]) == [(LINES[0], [(LINES[0], [(LINES[1], [])])])] and st["stats"]["bookmarks_added"] == 3
+    with pikepdf.open(st["dest"]) as p, p.open_outline() as o:
+        d = o.root[0].children[0].destination
+        assert d[0].objgen == p.pages[1].objgen and 700 < float(d[3]) <= 792
+
+
+def test_the_authors_bookmarks_are_kept(tmp_path, model):
+    src = make_pdf(tmp_path / "a.pdf", pages=2)
+    with pikepdf.open(src, allow_overwriting_input=True) as p:
+        with p.open_outline() as o:
+            o.root.append(pikepdf.OutlineItem("Mine", 1))
+        p.save(src)
+    st = jobs.process(src, tmp_path / "out")
+    assert _marks(st["dest"]) == [("Mine", [])] and st["stats"]["bookmarks_added"] == 0

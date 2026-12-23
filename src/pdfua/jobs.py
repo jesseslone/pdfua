@@ -67,6 +67,17 @@ def problems(st, min_tagged=0.9):
     return out
 
 
+def _review_headings(pdf, pages_dir, st):
+    """Settle the heading levels over the whole document. The file is still tagged if this fails."""
+    from . import headings, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            return headings.review(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+    except Exception as e:  # noqa: BLE001 - the levels read page by page are kept
+        st["notes"].append(f"heading levels were not reviewed as a whole ({type(e).__name__})")
+        return False
+
+
 def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
     """Read, tag and validate one PDF. on_update(state) is called with a dict:
     name, stage, page, pages, pages_done, secs, and at the end dest, verapdf, stats, error."""
@@ -114,9 +125,11 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             raise RuntimeError(f"{_page_list(got['errors'])} of {st['pages']} could not be read ({why}). "
                                "Nothing was written; run it again to read only what is missing")
         st["partial"] = got["partial"]
+        reviewed = _review_headings(pdf, pages_dir, st)
         st["stage"] = "tagging"
         push(st)
         st["stats"] = tag.run(pdf, pages_dir, dest, lang)
+        st["stats"]["headings_reviewed"] = reviewed
         if short := st["stats"].get("hidden_short_text"):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])
