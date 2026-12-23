@@ -1,0 +1,161 @@
+"""One document through the whole pipeline, reporting progress as it goes. Shared by the
+command line and the local web page."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+STAGES = ("queued", "reading", "tagging", "validating", "done", "failed")
+
+
+def verapdf(path: Path):
+    """("PASS"|"FAIL", [failed rule ids]) or None when veraPDF is not installed."""
+    exe = shutil.which("verapdf")
+    if not exe:
+        return None
+    r = subprocess.run([exe, "-f", "ua1", "--format", "text", "-v", str(path)], capture_output=True, text=True)
+    lines = r.stdout.strip().splitlines()
+    if not lines:
+        return ("ERROR", [])
+    verdict = lines[0].split()[0]
+    rules = sorted({ln.split()[1] for ln in lines[1:] if ln.strip().startswith("FAIL") and len(ln.split()) > 1})
+    return (verdict, rules)
+
+
+def _page_list(ps):
+    ps = [str(p) for p in ps]
+    return ("page " if len(ps) == 1 else "pages ") + ", ".join(ps[:8]) + (f" and {len(ps) - 8} more" if len(ps) > 8 else "")
+
+
+def protection(pdf: Path):
+    """What a rewritten copy would lose: "signed" and/or "restricted" (owner-password permissions)."""
+    import pikepdf
+    out = []
+    with pikepdf.open(pdf) as p:
+        if p.is_encrypted:
+            out.append("restricted")
+        form = p.Root.get("/AcroForm")
+        flags = int(form.get("/SigFlags", 0)) if isinstance(form, pikepdf.Dictionary) else 0
+        if flags & 1 and any(isinstance(o, pikepdf.Dictionary) and "/ByteRange" in o for o in p.objects) \
+                or "/Perms" in p.Root:
+            out.append("signed")
+    return out
+
+
+LOSS = {"signed": "the original is digitally signed; the new copy is not",
+        "restricted": "the original restricts printing or editing; the new copy does not"}
+
+
+def problems(st, min_tagged=0.9):
+    """Why a document needs a person before it is used, beyond the checks every document needs.
+    veraPDF cannot see these: a file whose text is all hidden still passes it."""
+    s, out = st.get("stats") or {}, []
+    if s.get("pages_empty"):
+        out.append(f"nothing on {_page_list(s['pages_empty'])} reaches a screen reader")
+    if s.get("pages_hidden_text"):
+        out.append(f"text on {_page_list(s['pages_hidden_text'])} was taken for a header, footer or decoration "
+                   "and is hidden from screen readers; check that it is")
+    if st.get("partial"):
+        out.append(f"the model's reply was cut off on {_page_list(st['partial'])}; text may be missing")
+    cov = coverage(s)
+    if cov is not None and cov < min_tagged:
+        out.append(f"only {cov:.0%} of the text was tagged; the rest is hidden from screen readers")
+    if st.get("stage") == "done" and cov is None and not s.get("figures_with_image"):
+        out.append("no text was found to tag")
+    return out
+
+
+def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
+    """Read, tag and validate one PDF. on_update(state) is called with a dict:
+    name, stage, page, pages, pages_done, secs, and at the end dest, verapdf, stats, error."""
+    from . import run_vlm, tag
+
+    pages_dir = out / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    st = {"name": pdf.name, "stage": "reading", "page": 0, "pages": 0, "pages_done": 0,
+          "started": time.time(), "secs": 0.0, "dest": None, "verapdf": None, "rules": [],
+          "stats": {}, "error": None, "partial": [], "problems": [], "notes": [], "page_secs": [], "page_status": []}
+    cb = on_update or (lambda s: None)
+
+    def push(s):
+        s["secs"] = time.time() - s["started"]
+        cb(s)
+    t_page = [time.time()]
+
+    def page_progress(i, n, status):
+        st["pages"] = n
+        st["page"] = i + 1
+        if len(st["page_status"]) != n:
+            st["page_status"] = (st["page_status"] + ["waiting"] * n)[:n]
+        st["page_status"][i] = status
+        if status == "reading":
+            t_page[0] = time.time()
+        if status in ("done", "cached", "error"):
+            st["pages_done"] = i + 1
+            if status == "done":
+                st["page_secs"].append(time.time() - t_page[0])
+        st["secs"] = time.time() - st["started"]
+        push(st)
+
+    try:
+        push(st)
+        import os
+        dest = out / pdf.name
+        if dest.exists() and dest.samefile(pdf):
+            raise ValueError("the output would overwrite the input; choose another --out folder")
+        from .worklog import made_by
+        st["made_by"] = made_by()
+        st["notes"] = [LOSS[k] for k in protection(pdf)]
+        got = run_vlm.run_doc(pdf, os.environ.get("PDFUA_PROMPT_VARIANT", "v4"), pages_dir, progress=page_progress)
+        if got["errors"]:
+            why = next(iter(got["errors"].values()))
+            raise RuntimeError(f"{_page_list(got['errors'])} of {st['pages']} could not be read ({why}). "
+                               "Nothing was written; run it again to read only what is missing")
+        st["partial"] = got["partial"]
+        st["stage"] = "tagging"
+        push(st)
+        st["stats"] = tag.run(pdf, pages_dir, dest, lang)
+        if short := st["stats"].get("hidden_short_text"):
+            st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
+                f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])
+                + (f"; and {len(short) - 5} more" if len(short) > 5 else ""))
+        for suffix in (".repaired.pdf", ".stage1.pdf"):
+            p = dest.with_suffix(suffix)
+            if p.exists():
+                p.unlink()
+        st["dest"] = str(dest)
+        if validate:
+            st["stage"] = "validating"
+            push(st)
+            v = verapdf(dest)
+            if v:
+                st["verapdf"], st["rules"] = v
+        st["stage"] = "done"
+        st["problems"] = problems(st)
+    except Exception as e:  # report, don't crash the batch
+        st["stage"] = "failed"
+        st["error"] = str(e) if type(e) in (RuntimeError, ValueError, run_vlm.NotConfigured) else f"{type(e).__name__}: {e}"
+    st["secs"] = time.time() - st["started"]
+    push(st)
+    return st
+
+
+def explain(rules):
+    """Failed veraPDF rules, with what to do about the one people meet most."""
+    out = "veraPDF rules " + ", ".join(rules)
+    if any(r.startswith("7.21.4.1") for r in rules):
+        out += (" (7.21.4.1: a font is not embedded. Install the font the PDF names (in Docker, "
+                "run setup.sh or setup.ps1 to give the container your fonts), or set "
+                "PDFUA_EMBED_FONTS=substitute to use an open look-alike. Symbol fonts such as Wingdings "
+                "are not embedded yet)")
+    return out
+
+
+def coverage(stats):
+    """Share of the page text that ended up tagged (the rest is marked as decoration)."""
+    t, o = stats.get("text_tagged", 0), stats.get("text_orphan", 0)
+    if not t + o and stats.get("text_artifact"):
+        return 0.0  # every word was taken for a header, footer or decoration
+    return t / (t + o) if t + o else None

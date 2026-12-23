@@ -1,0 +1,221 @@
+# pdfua
+
+pdfua adds accessibility tags to existing PDFs and checks the result against PDF/UA-1, using free, self-hosted tools.
+
+Commercial PDF remediation services are expensive. Meanwhile, more and more people have hardware capable of running AI models (or can buy inexpensive API tokens to do so). pdfua was built for the people who are badly under-resourced and need to get a large backlog done efficiently. It is a companion to the [wcag-guide](https://github.com/jesseslone/wcag-guide) project.
+
+The ADA Title II web rule's compliance dates are April 26, 2027 for public entities of 50,000 or more people, and April 26, 2028 for smaller ones and special districts ([Federal Register, April 20, 2026](https://www.federalregister.gov/documents/2026/04/20/2026-07663/extension-of-compliance-dates-for-nondiscrimination-on-the-basis-of-disability-accessibility-of-web)).
+
+pdfua is not a substitute for authoring documents with PDF/UA in mind from the start; it is mainly for recovering legacy documents that have not been rewritten. It is also useful for archives, where you keep older files as historical reference and label them as not current documentation.
+
+What it does: takes born-digital, scanned or mixed PDFs and writes tagged copies with a full structure tree (headings, lists, tables with header cells, figures with alt text, footnotes, running headers and footers as artifacts), document language and title, embedded fonts, and PDF/UA identification, then validates each with [veraPDF](https://verapdf.org/). The original pages are kept as they are: tags are added to the existing content, so nothing is re-typeset.
+
+- **No commercial services.** Any vision-language model behind an OpenAI-compatible API works
+  (on your own hardware or hosted).
+- **Small footprint.** Python with pikepdf, pypdfium2, pypdf and fontTools. No GPU on your side:
+  the model runs wherever your endpoint is.
+- **Checked, and honest about it.** Each output is checked with veraPDF when it is installed (it
+  is in the Docker image), and pdfua flags the documents that need a closer look.
+
+## What still needs a person
+
+veraPDF tests the rules a machine can test. A file can pass it and still read badly, so a pass is
+not proof that a document is accessible or meets the ADA rule. Before you publish a file, check:
+
+- **Reading order and headings:** does the outline match the page? Headings need the most checking,
+  both which lines are headings and their levels. `pdfua readback` or the web
+  page's preview shows what a screen reader gets.
+- **Tables:** are the right cells marked as headers?
+- **Alt text:** the model wrote it. Does it say what the picture is there to say?
+- **Scanned pages:** their text is the model's transcription. Proofread names, numbers and dates
+  against the page.
+
+A few minutes with NVDA or VoiceOver will catch most of it. pdfua itself warns when it
+seems to have hidden body text as a header or footer, when the model's reply was cut off, or when
+less than 90% of the text could be matched. It
+also lists shorter pieces it left out as decoration. It will not catch every mistake. If a page cannot be read at all, the document fails and no file is written.
+
+## How it works
+
+One model call per page: the page image, plus the previous page for context, returns the page's
+elements in reading order (headings, paragraphs, list items, tables with their rows, figures with
+alt text, artifacts). Everything after that is deterministic code: the model's text is aligned
+word by word with the text already in the PDF, each piece of page content is marked and attached
+to its element, and the structure tree is written. Scanned pages get an invisible text layer from
+the model's reading; a scan's existing OCR layer is replaced when it disagrees with what the page
+shows.
+
+The model's readings are saved per page as they arrive, so an interrupted run resumes where it
+stopped, and re-tagging after a code change costs no model calls.
+
+## Install
+
+```bash
+git clone https://github.com/jesseslone/pdfua.git && cd pdfua
+python -m venv .venv && . .venv/bin/activate
+pip install -e .
+```
+
+Python 3.10 or newer. Install [veraPDF](https://verapdf.org/software/) (it needs Java) on your
+`PATH` to have each output checked; `pdfua scan` requires it.
+
+Or with Docker (CPU only, veraPDF included):
+
+```bash
+./setup.sh                           # Windows: powershell -ExecutionPolicy Bypass -File setup.ps1
+# now set your model endpoint in .env (see "Configure the model")
+docker compose build
+cp ~/pdfs/*.pdf work/in/
+docker compose run --rm pdfua tag /work/in --out /work/out
+```
+
+**Setup copies your computer's fonts into `fonts/system`.** Many PDFs name a font such as Arial
+without carrying it inside the file, and PDF/UA requires it to be inside. pdfua adds it from your
+fonts, and a container cannot see those on its own. The copies stay on your computer: git and the
+Docker image leave them out. Run setup again after installing new fonts.
+
+**pdfua works best on a Windows PC or a Mac**, which come with the fonts most office PDFs name. On
+Linux, Arial, Times New Roman and the like usually have to be installed first. Without
+the named fonts, those files are still tagged but do not pass veraPDF.
+
+Scanned pages need a font for their text layer: Arial (on Windows and macOS) or the Liberation
+fonts (on Linux, the `fonts-liberation` package; they are in the Docker image).
+
+## The web page
+
+    pdfua serve
+
+opens a page on this machine (http://127.0.0.1:8765) where you can drop PDFs in and watch
+each page being read, with a time-left estimate. When a file is done you get its PDF/UA
+verdict, how much of its text was tagged, a download link, and a preview of the reading order a
+screen reader will follow, tables included. It uses only the Python standard library and
+listens on this machine only unless you pass `--host`. There is no login, so use `--host` only on
+a network where everyone may see the documents.
+
+On the command line, `pdfua tag` shows the same progress live, one line per document, and
+ends with a summary. Piped to a log it prints plain lines instead.
+
+## Configure the model
+
+**Every page goes to this endpoint as an image.** For confidential documents, use a model on your
+own hardware.
+
+Copy `.env.example` to `.env` and set:
+
+```bash
+PDFUA_VLM_BASE_URL=http://localhost:8000/v1   # any OpenAI-compatible /v1 root
+PDFUA_VLM_MODEL=your-vision-model
+PDFUA_VLM_API_KEY=                            # if the endpoint needs one (sent as Bearer)
+# Optional sampling overrides. Leave blank to use the server's defaults:
+PDFUA_VLM_TEMPERATURE=
+PDFUA_VLM_TOP_P=
+PDFUA_VLM_SEED=
+PDFUA_VLM_EXTRA_BODY=                         # JSON merged into each request, e.g. {"top_k":20}
+PDFUA_VLM_CONCURRENCY=2                       # documents processed at once
+PDFUA_VLM_TIMEOUT=600                         # seconds per request
+PDFUA_VLM_RETRIES=3
+```
+
+Tested with a vision model released in late 2026. Results depend on the model, so check a
+few of your own documents before a large run.
+
+Sampling parameters are only sent when set. Many served models ship tuned defaults that work
+better than a forced `temperature: 0`.
+
+## Use
+
+```bash
+pdfua tag report.pdf minutes.pdf --out tagged/    # tagged/report.pdf, tagged/minutes.pdf
+pdfua tag inbox/ --out tagged/                    # every PDF in a folder
+pdfua readback tagged/report.pdf                  # the structure and text a screen reader gets
+```
+
+`--lang` sets the document language; without it pdfua uses the file's own language entry, or
+detects it from the text (nine western European languages). Model readings are kept in
+`tagged/pages/`. The original file is never changed. A copy does not keep a digital signature or
+owner-password restrictions, and pdfua says so when the original had them.
+
+### Already-tagged files
+
+```bash
+pdfua repair brochure.pdf brochure-fixed.pdf
+```
+
+keeps a file's own tags (its reading order, headings and tables, often someone's careful work)
+and fixes only what PDF/UA fails on: language, title, fonts, page decoration left outside the
+tags, table header scope, link and formula text, and image descriptions (one model call per
+undescribed image; `--no-vlm` skips them). If most of the text sits outside the tags, there is
+too little to keep, and it says so; `pdfua tag` then tags the file afresh. Some
+faults in the tags themselves are not fixed yet, such as links outside a Link tag, stray elements in
+table rows and skipped heading levels, so not every file passes afterwards. It names the rules that still fail, and `pdfua tag` is the
+alternative.
+
+### A whole folder, in place
+
+```bash
+pdfua scan /shared/policies --backup /shared/policies-originals --dry-run   # what it would do
+pdfua scan /shared/policies --backup /shared/policies-originals
+pdfua restore /shared/policies --backup /shared/policies-originals          # undo
+```
+
+checks every PDF under the folder. Files that already pass are left alone, tagged files are
+repaired, untagged ones are tagged. A new file replaces the original only if it passes veraPDF,
+at least 90% of its text was tagged (`--min-tagged`) and nothing was flagged; signed and
+restricted files are left alone; the original is copied to the backup
+folder first, under the same relative path, and the swap is a single rename. Progress is kept in
+`.pdfua-scan.json` in the backup folder, so a second run skips finished files and an interrupted run
+resumes. Each run writes a report of every file and why it was or was not changed. All of this goes in the
+backup folder; nothing is added to the scanned folder. **If you scan a website's files, keep the
+backup folder outside the website**, or the originals and the reports can be downloaded.
+
+With `--server http://host:8765` the files are tagged by a running `pdfua serve` and show up on
+its page as they go; backups and swaps still happen where the scan runs. The page has a setting
+for how many model calls run at once (start value: `PDFUA_VLM_CONCURRENCY`).
+
+### The work log
+
+Every file pdfua finishes is added to a log on your own computer: when, which version and model, the
+file and its fingerprint, what was fixed, the veraPDF result and what still needs a person. When a
+later version does something better, the log tells you which files were made without it. It is
+`~/.pdfua/log.jsonl` (`log/log.jsonl` with Docker; set `PDFUA_LOG_DIR` to move it). pdfua never sends
+it anywhere. It names your files and their open problems, so keep it private. The PDFs themselves
+carry the standard PDF/UA label but not pdfua's name or version.
+
+## Fonts
+
+PDF/UA requires every font to be embedded. pdfua never swaps fonts by default: it embeds the
+**real** font a PDF names (Arial, Times New Roman, Arial Narrow, ...) from the machine's own font
+folders, only when that font's license flag permits embedding, and only the characters used.
+A font that is not installed is left as it is and reported; the file is still fully tagged.
+Symbol fonts (Symbol, Wingdings, Webdings) are always left as they are, so a file that draws bullets
+or checkboxes with one that is not embedded will not pass veraPDF yet.
+`PDFUA_EMBED_FONTS=substitute` opts in to open Liberation fonts fitted to the original widths.
+
+In Docker, `setup.sh` or `setup.ps1` gives the container your fonts ([how](#install)). You can also put
+other fonts you are licensed to use in `fonts/`. The image itself has only the open Liberation fonts.
+
+## Code
+
+- `src/pdfua/run_vlm.py`: sends each page to the model and saves its answer as it lands;
+  `prompts.py` holds the prompt.
+- `post.py`: clean-up: title detection, and heading and list levels across pages from the
+  numbering markers (A., 1., a., (1), i.).
+- `tag.py`: writes the tagged PDF: marked content on the original page content, the structure
+  tree, the invisible text layer for scans, font and metadata fixes.
+- `pdfpage.py`: reads pages (words, positions, rendering) with PDFium.
+- `fonts.py`: font embedding.
+- `repair.py`: fixes an already-tagged file in place of re-tagging it.
+- `scan.py`: folder scan with backups, resume and restore; `serve.py` and `web/` the page.
+- `readback.py`: prints the tagged structure tree in reading order.
+- `tiebreak.py` (optional): re-asks the model on uncertain pages and takes a vote.
+- `structure.py`, `struct_extract.py` (optional): structured extraction (document parts,
+  title-block metadata, section and item tree) with a check that no text was lost.
+
+Tests: `pip install -e ".[dev]" && python -m pytest` (no model or network needed).
+
+## License
+
+MIT. See [LICENSE](LICENSE). Dependencies carry their own licenses; see
+[docs/OPEN_SOURCE_COMPLIANCE.md](docs/OPEN_SOURCE_COMPLIANCE.md).
+
+Contributions welcome, especially test documents you are free to share and screen-reader findings.

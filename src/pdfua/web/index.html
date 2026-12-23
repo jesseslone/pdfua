@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pdfua: accessible PDFs</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5b6470; --line: #e2e5ea;
+    --accent: #2457d6; --accent-ink: #fff; --ok: #1a7f4b; --ok-bg: #e5f4ec; --bad: #b42318; --bad-bg: #fdecea;
+    --warn: #8a5a00; --warn-bg: #fff4dc; --track: #e8ebf0; --cached: #9db4ec; --reading: #2457d6;
+    --radius: 12px; --focus: 0 0 0 3px rgba(36, 87, 214, .45);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --card: #171b21; --ink: #e8ebef; --muted: #9aa4b1; --line: #2a3039;
+      --accent: #6b93ff; --accent-ink: #0b0e12; --ok: #4cc38a; --ok-bg: #12291e; --bad: #ff7b72; --bad-bg: #2d1414;
+      --warn: #e3b341; --warn-bg: #2b2210; --track: #262c35; --cached: #3b4f86; --reading: #6b93ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+  header h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -.01em; }
+  header p { margin: 0 0 24px; color: var(--muted); }
+  .skip { position: absolute; left: -999px; } .skip:focus { left: 12px; top: 12px; background: var(--card); padding: 8px; }
+
+  .drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+          border: 2px dashed var(--line); border-radius: var(--radius); background: var(--card);
+          padding: 36px 20px; text-align: center; transition: border-color .15s, background .15s; }
+  .drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, var(--card)); }
+  .drop strong { font-size: 16px; }
+  .drop .hint { color: var(--muted); font-size: 13px; }
+  button, .btn { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--card);
+                 color: var(--ink); padding: 7px 14px; cursor: pointer; text-decoration: none; display: inline-flex;
+                 align-items: center; gap: 6px; }
+  button.primary, .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button:focus-visible, .btn:focus-visible, summary:focus-visible { outline: none; box-shadow: var(--focus); }
+  button:hover, .btn:hover { filter: brightness(.97); }
+
+  .settings { display: flex; align-items: center; gap: 10px; margin-top: 16px; font-size: 14px; }
+  .settings input { width: 64px; font: inherit; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line);
+                    background: var(--card); color: var(--ink); }
+  .settings input:focus-visible { outline: none; box-shadow: var(--focus); }
+  .settings .hint { color: var(--muted); }
+  .toolbar { display: flex; justify-content: space-between; align-items: baseline; margin: 28px 0 10px; }
+  .toolbar h2 { font-size: 16px; margin: 0; }
+  .toolbar .sum { color: var(--muted); font-size: 13px; }
+  .empty { color: var(--muted); text-align: center; padding: 28px; border: 1px solid var(--line);
+           border-radius: var(--radius); background: var(--card); }
+
+  ul.jobs { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .job { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
+  .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .name { font-weight: 600; overflow-wrap: anywhere; flex: 1 1 260px; }
+  .chip { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--track); color: var(--muted); white-space: nowrap; }
+  .chip.ok { background: var(--ok-bg); color: var(--ok); } .chip.bad { background: var(--bad-bg); color: var(--bad); }
+  .chip.busy { background: color-mix(in srgb, var(--accent) 14%, var(--card)); color: var(--accent); }
+  .meta { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .bar { height: 8px; border-radius: 99px; background: var(--track); overflow: hidden; margin-top: 12px; }
+  .bar > span { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width .4s ease; }
+  .bar.indet > span { width: 35% !important; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+  .pages { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 10px; }
+  .pages i { width: 10px; height: 10px; border-radius: 3px; background: var(--track); }
+  .pages i.done { background: var(--accent); } .pages i.cached { background: var(--cached); }
+  .pages i.reading { background: var(--reading); animation: pulse 1s ease-in-out infinite; }
+  .pages i.error { background: var(--bad); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+  .result { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; }
+  .stat { min-width: 110px; } .stat b { display: block; font-size: 18px; } .stat small { color: var(--muted); }
+  .note { margin-top: 10px; font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); }
+  .note.bad { background: var(--bad-bg); color: var(--bad); }
+  .actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .preview { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; max-height: 420px; overflow: auto; }
+  .preview ol { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+  .preview li { padding: 3px 0; border-bottom: 1px dashed var(--line); }
+  .preview .role { display: inline-block; min-width: 54px; font: 600 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+                   color: var(--accent); margin-right: 8px; }
+  .preview .h { font-weight: 650; }
+  .tbl { border-collapse: collapse; margin: 6px 0 4px; font-size: 13px; }
+  .tbl th, .tbl td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .tbl th { background: var(--track); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  footer { margin-top: 40px; color: var(--muted); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<a class="skip" href="#list">Skip to documents</a>
+<div class="wrap">
+  <header>
+    <h1>pdfua</h1>
+    <p>Make PDFs accessible: each page is read by a vision model, then tagged for screen readers and checked against PDF/UA.</p>
+  </header>
+
+  <main>
+    <section class="drop" id="drop" aria-labelledby="drop-title">
+      <strong id="drop-title">Drop PDFs here</strong>
+      <span class="hint">or</span>
+      <button class="primary" id="pick" type="button">Choose files…</button>
+      <input id="file" type="file" accept="application/pdf,.pdf" multiple hidden>
+      <span class="hint">Files stay on this machine and the model server you configured.</span>
+    </section>
+
+    <div class="settings">
+      <label for="conc">Parallel model calls</label>
+      <input id="conc" type="number" min="1" max="64" step="1" inputmode="numeric">
+      <span class="hint" id="busy" aria-live="off"></span>
+    </div>
+
+    <div class="toolbar">
+      <h2 id="list">Documents</h2>
+      <span class="sum" id="sum"></span>
+    </div>
+    <div id="empty" class="empty">No documents yet.</div>
+    <ul class="jobs" id="jobs" aria-describedby="sum"></ul>
+    <div class="sr" aria-live="polite" id="live"></div>
+  </main>
+  <footer>Tested on English documents. Always check important files with a screen reader.</footer>
+</div>
+
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const dur = s => { s = Math.round(s || 0); return s >= 60 ? `${Math.floor(s/60)}m ${String(s%60).padStart(2,"0")}s` : `${s}s`; };
+const STAGE = { queued: "Waiting", reading: "Reading pages", tagging: "Tagging", validating: "Checking PDF/UA", done: "Done", failed: "Failed" };
+const announced = new Set(), open = new Set(), previews = {};
+let timer = null;
+
+function chip(j) {
+  if (j.stage === "failed") return `<span class="chip bad">Failed</span>`;
+  if (j.stage !== "done") return `<span class="chip busy">${STAGE[j.stage] || j.stage}</span>`;
+  if (j.verapdf === "FAIL") return `<span class="chip bad">veraPDF issues</span>`;
+  if ((j.problems || []).length) return `<span class="chip bad">! Needs a look</span>`;
+  if (j.verapdf === "PASS") return `<span class="chip ok">✓ veraPDF pass</span>`;
+  return `<span class="chip">Tagged (not validated)</span>`;
+}
+
+function progress(j) {
+  const n = j.pages || 0, k = j.pages_done || 0;
+  if (j.stage === "done" || j.stage === "failed") return "";
+  const indet = j.stage !== "reading" || !n;
+  const pct = indet ? 0 : Math.round(100 * k / n);
+  const label = j.stage === "reading" && n ? `Page ${Math.min(k + 1, n)} of ${n}` : STAGE[j.stage];
+  const dots = (j.page_status || []).map((s, i) => `<i class="${s}" title="Page ${i+1}: ${s}"></i>`).join("");
+  return `<div class="bar ${indet ? "indet" : ""}" role="progressbar" aria-label="${esc(j.name)}: ${esc(label)}"
+            ${indet ? "" : `aria-valuemin="0" aria-valuemax="${n}" aria-valuenow="${k}"`}><span style="width:${pct}%"></span></div>
+          <div class="meta">${esc(label)} · ${dur(j.secs)} elapsed${j.eta ? ` · about ${dur(j.eta)} left` : ""}</div>
+          ${dots ? `<div class="pages" aria-hidden="true">${dots}</div>` : ""}`;
+}
+
+function result(j) {
+  if (j.stage === "failed") return `<div class="note bad">${esc(j.error || "Something went wrong.")}</div>`;
+  if (j.stage !== "done") return "";
+  const cov = j.coverage == null ? "–" : `${Math.round(j.coverage * 100)}%`;
+  let notes = "";
+  if (j.verapdf === "FAIL") notes += `<div class="note bad">The checker found problems: ${esc((j.rules || []).join(", ") || "see veraPDF")}</div>`;
+  if (j.scanned || j.overlaid) notes += `<div class="note">${j.scanned} page(s) had no usable text and were read from the image; check those pages' wording.</div>`;
+  for (const p of j.problems || []) notes += `<div class="note bad">Needs a look: ${esc(p)}.</div>`;
+  for (const p of j.notes || []) notes += `<div class="note">Note: ${esc(p)}.</div>`;
+  if (!(j.problems || []).length && j.coverage != null && j.coverage < .95) notes += `<div class="note">Some text could not be matched and is hidden from screen readers. Worth a manual check.</div>`;
+  return `<div class="result">
+      <div class="stat"><b>${j.pages}</b><small>pages</small></div>
+      <div class="stat"><b>${cov}</b><small>of the text tagged</small></div>
+      <div class="stat"><b>${dur(j.secs)}</b><small>total time</small></div>
+    </div>${notes}
+    <div class="actions">
+      <a class="btn primary" href="/download/${j.id}" download>Download tagged PDF</a>
+      <button type="button" data-preview="${j.id}" aria-expanded="${open.has(j.id)}" aria-controls="pv-${j.id}">
+        ${open.has(j.id) ? "Hide" : "Preview"} reading order</button>
+    </div>
+    <div class="preview" id="pv-${j.id}" ${open.has(j.id) ? "" : "hidden"}>${previews[j.id] || "Loading…"}</div>`;
+}
+
+function render(list) {
+  $("#empty").hidden = list.length > 0;
+  const busy = list.filter(j => !["done", "failed"].includes(j.stage)).length;
+  const passed = list.filter(j => j.verapdf === "PASS").length;
+  $("#sum").textContent = list.length ? `${list.length} document${list.length > 1 ? "s" : ""} · ${busy ? busy + " in progress · " : ""}${passed} pass PDF/UA` : "";
+  const ul = $("#jobs");
+  for (const j of list) {
+    let li = document.getElementById("job-" + j.id);
+    if (!li) { li = document.createElement("li"); li.className = "job"; li.id = "job-" + j.id; ul.prepend(li); }
+    const html = `<div class="row"><span class="name">${esc(j.name)}</span>${chip(j)}</div>${progress(j)}${result(j)}`;
+    if (li._html !== html) { li.innerHTML = html; li._html = html; }
+    if ((j.stage === "done" || j.stage === "failed") && !announced.has(j.id)) {
+      announced.add(j.id);
+      if (document.readyState === "complete" && timer) $("#live").textContent =
+        `${j.name}: ${j.stage === "failed" ? "failed" : j.verapdf === "PASS" ? "finished, passes PDF/UA" : "finished"}`;
+    }
+  }
+  return busy;
+}
+
+async function settings() {
+  try {
+    const s = await (await fetch("/api/settings")).json();
+    const box = $("#conc");
+    if (document.activeElement !== box) box.value = s.concurrency;
+    $("#busy").textContent = s.busy || s.waiting ? `${s.busy} running, ${s.waiting} waiting` : "idle";
+  } catch {}
+}
+$("#conc").addEventListener("change", async ev => {
+  const n = parseInt(ev.target.value, 10);
+  if (!(n >= 1 && n <= 64)) return;
+  await fetch(`/api/settings?concurrency=${n}`, { method: "POST" });
+  $("#live").textContent = `Parallel model calls set to ${n}`;
+  settings();
+});
+
+async function poll() {
+  clearTimeout(timer);
+  settings();
+  try {
+    const list = await (await fetch("/api/jobs")).json();
+    const busy = render(list);
+    timer = setTimeout(poll, busy ? 1000 : 4000);
+  } catch { timer = setTimeout(poll, 3000); }
+}
+
+function outline(items) {
+  // the reading order as a screen reader meets it; tables drawn as grids
+  let html = "<ol>", i = 0;
+  while (i < items.length && i < 2000) {
+    const it = items[i];
+    if (it.role === "Table") {
+      const d = it.depth, rows = [];
+      i++;
+      while (i < items.length && items[i].depth > d) {
+        const c = items[i];
+        if (c.role === "TR") rows.push([]);
+        else if ((c.role === "TH" || c.role === "TD") && c.text !== undefined) {
+          if (!rows.length) rows.push([]);
+          const last = rows[rows.length - 1];
+          const prev = last[last.length - 1];
+          if (prev && prev.depth < c.depth) prev.text += " " + c.text; else last.push({ role: c.role, text: c.text, depth: c.depth });
+        } else if (c.text && rows.length) {
+          const last = rows[rows.length - 1]; if (last.length) last[last.length - 1].text += " " + c.text;
+        }
+        i++;
+      }
+      html += `<li style="padding-left:${Math.min(d, 6) * 10}px"><span class="role">Table</span>
+        <table class="tbl">${rows.filter(r => r.length).map(r => "<tr>" + r.map(c => c.role === "TH" ? `<th>${esc(c.text)}</th>` : `<td>${esc(c.text)}</td>`).join("") + "</tr>").join("")}</table></li>`;
+      continue;
+    }
+    if (it.text) {
+      const h = /^H\d?$|^Title$/.test(it.role);
+      html += `<li style="padding-left:${Math.min(it.depth, 6) * 10}px"><span class="role">${esc(it.role)}</span><span class="${h ? "h" : ""}">${esc(it.text.slice(0, 300))}</span></li>`;
+    }
+    i++;
+  }
+  return html + "</ol>";
+}
+
+async function preview(id) {
+  if (open.has(id)) { open.delete(id); } else {
+    open.add(id);
+    if (!previews[id]) {
+      try {
+        const items = await (await fetch(`/api/readback/${id}`)).json();
+        previews[id] = outline(items);
+      } catch { previews[id] = "Could not load the preview."; }
+    }
+  }
+  document.querySelectorAll(".job").forEach(li => li._html = null);
+  poll();
+}
+
+async function upload(files) {
+  for (const f of files) {
+    if (!/\.pdf$/i.test(f.name) && f.type !== "application/pdf") { $("#live").textContent = `${f.name} is not a PDF`; continue; }
+    const r = await fetch(`/api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+    $("#live").textContent = r.ok ? `${f.name} added` : `${f.name}: ${(await r.json()).error}`;
+  }
+  poll();
+}
+
+const drop = $("#drop");
+["dragenter", "dragover"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", ev => upload(ev.dataTransfer.files));
+document.addEventListener("dragover", ev => ev.preventDefault());
+document.addEventListener("drop", ev => ev.preventDefault());
+$("#pick").addEventListener("click", () => $("#file").click());
+$("#file").addEventListener("change", ev => { upload(ev.target.files); ev.target.value = ""; });
+$("#jobs").addEventListener("click", ev => { const b = ev.target.closest("[data-preview]"); if (b) preview(b.dataset.preview); });
+poll();
+</script>
+</body>
+</html>

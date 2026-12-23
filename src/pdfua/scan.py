@@ -1,0 +1,340 @@
+"""Remediate a folder tree in place, with backups.
+
+    pdfua scan DIR --backup BACKUP_DIR [--dry-run]
+    pdfua restore DIR --backup BACKUP_DIR [--dry-run]
+
+Every PDF under DIR is checked. A file that already passes PDF/UA is left alone. The rest are
+tagged; a tagged file replaces the original only if it passes veraPDF and enough of its text was
+tagged. The original is first copied to BACKUP_DIR under the same relative path (an existing
+backup is never overwritten), then the new file is swapped in with one atomic rename, so an
+interrupted run never leaves a half-written PDF.
+
+Progress is kept in BACKUP_DIR/.pdfua-scan.json (one entry per file, with its fingerprint), so a
+second run skips files already done and resumes after a crash; a file edited since it was remediated
+is picked up again. Nothing but the PDFs themselves changes in DIR, which may be a public web folder.
+Each run writes a report (JSON) to BACKUP_DIR. `restore` puts the originals back.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import __version__, worklog
+
+MANIFEST = ".pdfua-scan.json"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_manifest(root: Path, backup: Path) -> dict:
+    """The record of what was done to the files of root. It lives with the backups."""
+    p = backup / MANIFEST
+    if not p.exists():
+        return {"version": 1, "root": str(root), "files": {}}
+    with open(p) as f:
+        man = json.load(f)
+    was = Path(man.get("root") or root)
+    if was != root and was.is_dir():  # a folder that moved, or is mounted elsewhere, is fine
+        raise SystemExit(f"{backup} already holds the backups of {was}; give {root} a backup folder of its own")
+    man["root"] = str(root)
+    return man
+
+
+def save_manifest(backup: Path, man: dict) -> None:
+    backup.mkdir(parents=True, exist_ok=True)
+    p = backup / MANIFEST
+    tmp = p.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        json.dump(man, f, indent=1)
+    tmp.replace(p)
+
+
+def find_pdfs(root: Path, backup: Path):
+    backup = backup.resolve()
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() != ".pdf":
+            continue
+        rp = p.resolve()
+        if backup == rp.parent or backup in rp.parents:  # never remediate the backups
+            continue
+        if any(part.startswith(".") for part in p.relative_to(root).parts):
+            continue
+        yield p
+
+
+def backup_and_swap(root: Path, backup: Path, rel: str, new_pdf: Path) -> None:
+    """Copy the original to backup/rel (unless a backup is already there), then replace it."""
+    data = new_pdf.read_bytes()
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("remediated file is not a PDF")
+    original = root / rel
+    dest = backup / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        shutil.copy2(original, dest)
+    fd, tmp = tempfile.mkstemp(dir=original.parent, suffix=".pdfua.tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        shutil.copymode(original, tmp)
+        Path(tmp).replace(original)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def tag_state(path: Path):
+    """("accessible", None) when tagged and passing veraPDF PDF/UA-1; ("tagged", [failed rules])
+    when it has tags of its own but fails; ("untagged", None) otherwise."""
+    import pikepdf
+    from .jobs import verapdf
+    try:
+        with pikepdf.open(path) as pdf:
+            if "/StructTreeRoot" not in pdf.Root:
+                return "untagged", None
+    except Exception:
+        return "untagged", None
+    v = verapdf(path)
+    if v and v[0] == "PASS":
+        return "accessible", None
+    return "tagged", (v[1] if v else [])
+
+
+def remote_process(path: Path, rel: str, server: str, out: Path, on_update=None, poll=2.0):
+    """Tag one file on a running `pdfua serve`: upload it, follow its job (it shows on the server's
+    page), download the result. Returns the same kind of state dict as jobs.process."""
+    import urllib.parse
+    import urllib.request
+    base = server.rstrip("/")
+    req = urllib.request.Request(f"{base}/api/upload?name={urllib.parse.quote(rel)}", data=path.read_bytes(),
+                                 method="POST", headers={"Content-Type": "application/pdf"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        jid = json.load(r)["id"]
+    st = {"name": path.name}
+    while True:
+        with urllib.request.urlopen(f"{base}/api/job/{jid}", timeout=60) as r:
+            j = json.load(r)
+        st.update(j)
+        st["name"] = path.name
+        st["stats"] = {} if j.get("coverage") is None else \
+            {"text_tagged": round(j["coverage"] * 10000), "text_orphan": 10000 - round(j["coverage"] * 10000)}
+        if on_update:
+            on_update(dict(st))
+        if j["stage"] in ("done", "failed"):
+            break
+        time.sleep(poll)
+    if st["stage"] == "done":
+        dest = out / path.name
+        with urllib.request.urlopen(f"{base}/download/{jid}", timeout=300) as r:
+            dest.write_bytes(r.read())
+        st["dest"] = str(dest)
+    return st
+
+
+def _repair_one(p, out, lang, progress=None):
+    """Repair an already-tagged file; the state dict has the same shape as jobs.process."""
+    import os
+    from .jobs import verapdf
+    from .repair import repair
+    t0 = time.time()
+    st = {"name": p.name, "stage": "repairing", "secs": 0}
+    if progress:
+        progress(dict(st))
+    dest = out / p.name
+    try:
+        r = repair(p, dest, lang, vlm=bool(os.environ.get("PDFUA_VLM_BASE_URL")))
+    except Exception as e:  # noqa: BLE001 - reported per file
+        return {**st, "stage": "failed", "error": f"repair: {e}"}
+    if r.get("retag_advised"):
+        return {**st, "stage": "failed", **r}
+    v = verapdf(dest)
+    tagged = r.get("text_in_tags", 1.0)
+    st.update(made_by=worklog.made_by(bool(r.get("figure_alt_by_model"))),
+              stage="done", dest=str(dest), verapdf=v[0] if v else None, rules=v[1] if v else [],
+              secs=time.time() - t0,
+              stats={**r, "text_tagged": round(tagged * 10000), "text_orphan": 10000 - round(tagged * 10000)})
+    if progress:
+        progress(dict(st))
+    return st
+
+
+def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, progress=None,
+             retag_tagged=False, server=None):
+    from .jobs import LOSS, coverage, process, protection
+
+    root, backup = Path(root).resolve(), Path(backup).resolve()
+    if backup == root:
+        raise SystemExit("the backup folder must not be the folder being scanned")
+    if not root.is_dir():
+        raise SystemExit(f"not a folder: {root}")
+    if shutil.which("verapdf") is None and not dry_run and not server:
+        raise SystemExit("veraPDF is not installed: files are only replaced after they pass it. "
+                         "Install veraPDF (see README) or use --dry-run.")
+    man = load_manifest(root, backup)
+    work = backup / ".pdfua-work"
+    report = {"started": _now(), "root": str(root), "backup": str(backup), "dry_run": dry_run, "files": [],
+              "pdfua": __version__, "warnings": []}
+    if root in backup.parents:
+        report["warnings"].append("the backup folder is inside the scanned folder. If that folder is public (a website), "
+                                  "so are the originals and the record of what was fixed; choose a private folder")
+    todo = []
+    for p in find_pdfs(root, backup):
+        rel = str(p.relative_to(root))
+        h = _sha256(p)
+        ent = man["files"].get(rel)
+        if ent and ent.get("sha256") == h and ent.get("state") in ("remediated", "accessible"):
+            report["files"].append({"file": rel, "action": "skipped", "why": f"already {ent['state']}"})
+            continue
+        state, rules = tag_state(p)
+        try:
+            lost = protection(p) if state != "accessible" else []
+        except Exception:  # unreadable: reported when it is tagged
+            lost = []
+        if lost:
+            report["files"].append({"file": rel, "action": "kept original",
+                                    "why": "; ".join(LOSS[k] for k in lost) + ". Use `pdfua tag` to make a separate copy"})
+            continue
+        if state == "accessible":
+            man["files"][rel] = {"sha256": h, "state": "accessible", "checked": _now()}
+            report["files"].append({"file": rel, "action": "skipped", "why": "already passes PDF/UA"})
+            continue
+        # someone tagged it: their tags are kept and only the failing rules are fixed (repair),
+        # unless --retag-tagged asks for a fresh tagging
+        todo.append((p, rel, h, "repair" if state == "tagged" and not retag_tagged else "tag", rules))
+    if not dry_run:
+        save_manifest(backup, man)
+    if dry_run:
+        for _, rel, _, mode, rules in todo:
+            report["files"].append({"file": rel, "action": "would repair" if mode == "repair" else "would tag",
+                                    **({"why": "tagged, fails " + ", ".join(rules[:6])} if rules else {})})
+        return _finish(report, backup, dry_run)
+
+    lock = __import__("threading").Lock()
+
+    def one(item):
+        p, rel, h, mode, _ = item
+        out = work / hashlib.sha1(rel.encode()).hexdigest()[:12]
+        out.mkdir(parents=True, exist_ok=True)
+        if mode == "repair":
+            st = _repair_one(p, out, lang, progress)
+            if st.get("retag_advised"):
+                rec = {"file": rel, "action": "kept original",
+                       "why": f"{st.get('error')}: too little to repair; --retag-tagged tags it afresh"}
+                with lock:
+                    man["files"][rel] = {"sha256": h, "state": "kept", "why": rec["why"], "checked": _now()}
+                    save_manifest(backup, man)
+                    report["files"].append(rec)
+                shutil.rmtree(out, ignore_errors=True)
+                return rec
+        elif server:
+            try:
+                st = remote_process(p, rel, server, out, progress)
+            except Exception as e:  # noqa: BLE001 - reported per file
+                st = {"stage": "failed", "error": f"server: {e}"}
+        else:
+            st = process(p, out, lang, True, progress)
+        rec = {"file": rel, "pages": st.get("pages"), "secs": round(st.get("secs") or 0, 1)}
+        cov = coverage(st.get("stats") or {})
+        rec["tagged"] = round(cov, 3) if cov is not None else None
+        if st["stage"] != "done":
+            rec.update(action="failed", why=st.get("error") or "tagging failed")
+        elif st.get("verapdf") != "PASS":
+            rec.update(action="kept original", why="tagged file did not pass veraPDF: " + ", ".join(st.get("rules") or []))
+        elif cov is None:
+            rec.update(action="kept original", why="no text was found to tag")
+        elif cov < min_tagged:
+            rec.update(action="kept original", why=f"only {cov:.0%} of the text could be tagged (minimum {min_tagged:.0%})")
+        elif blocking := [w for w in st.get("problems") or [] if not w.startswith("only ")]:
+            rec.update(action="kept original", why="; ".join(blocking))
+        elif (st.get("stats") or {}).get("figure_alt_placeholder"):
+            rec.update(action="kept original", why=f"{st['stats']['figure_alt_placeholder']} image(s) could not be described")
+        elif _sha256(p) != h:
+            rec.update(action="kept original", why="the file changed while it was being remediated")
+        else:
+            try:
+                backup_and_swap(root, backup, rel, Path(st["dest"]))
+                rec.update(action="repaired" if mode == "repair" else "replaced", backup=str(backup / rel))
+                if mode == "repair":
+                    rec["fixes"] = {k: v for k, v in (st.get("stats") or {}).items()
+                                    if isinstance(v, int) and v and k not in ("text_tagged", "text_orphan")}
+            except Exception as e:  # noqa: BLE001 - reported, the original is untouched
+                rec.update(action="failed", why=f"swap failed: {e}")
+        if st.get("notes"):
+            rec["notes"] = st["notes"]
+        with lock:
+            if rec["action"] in ("replaced", "repaired"):
+                man["files"][rel] = {"sha256": _sha256(root / rel), "original_sha256": h,
+                                     "state": "remediated", "remediated": _now(), **(st.get("made_by") or {})}
+                worklog.add("scan", p, p, st, source_sha256=h, backup=str(backup / rel))
+            else:
+                man["files"][rel] = {"sha256": h, "state": "failed" if rec["action"] == "failed" else "kept",
+                                     "why": rec.get("why"), "checked": _now()}
+            save_manifest(backup, man)
+            report["files"].append(rec)
+        if rec["action"] != "failed":  # a failed file keeps its page readings for the next run
+            shutil.rmtree(out, ignore_errors=True)
+        return rec
+
+    with ThreadPoolExecutor(max(1, jobs)) as ex:
+        list(ex.map(one, todo))
+    if work.is_dir() and not any(work.iterdir()):
+        work.rmdir()
+    return _finish(report, backup, dry_run)
+
+
+def _finish(report, backup, dry_run):
+    report["finished"] = _now()
+    counts = {}
+    for f in report["files"]:
+        counts[f["action"]] = counts.get(f["action"], 0) + 1
+    report["summary"] = counts
+    if not dry_run:
+        backup.mkdir(parents=True, exist_ok=True)
+        path = backup / f"pdfua-report-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        with open(path, "w") as f:
+            json.dump(report, f, indent=1)
+        report["report_path"] = str(path)
+    return report
+
+
+def run_restore(root, backup, dry_run=False):
+    """Put every backed-up original back where it came from (only files this tool replaced)."""
+    root, backup = Path(root).resolve(), Path(backup).resolve()
+    man = load_manifest(root, backup)
+    done = []
+    for rel, ent in sorted(man["files"].items()):
+        if ent.get("state") != "remediated":
+            continue
+        src, dst = backup / rel, root / rel
+        if not src.exists():
+            done.append({"file": rel, "action": "missing backup"})
+            continue
+        if dst.exists() and _sha256(dst) != ent.get("sha256"):
+            done.append({"file": rel, "action": "left alone", "why": "edited since it was remediated"})
+            continue
+        if not dry_run:
+            fd, tmp = tempfile.mkstemp(dir=dst.parent, suffix=".pdfua.tmp")
+            os.close(fd)
+            shutil.copy2(src, tmp)
+            Path(tmp).replace(dst)
+            man["files"][rel] = {"sha256": _sha256(dst), "state": "restored", "restored": _now()}
+            save_manifest(backup, man)
+        done.append({"file": rel, "action": "would restore" if dry_run else "restored"})
+    return done

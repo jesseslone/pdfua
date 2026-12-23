@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdfua"
+version = "0.2.0"
+description = "Tag existing PDFs for accessibility (PDF/UA) with a vision model, on any OpenAI-compatible endpoint"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{name = "pdfua contributors"}]
+dependencies = [
+  "pikepdf>=9",
+  "pypdfium2>=5",
+  "pypdf>=5",
+  "fonttools>=4.50",
+  "pdfminer.six>=20240706",
+  "Pillow>=10",
+]
+
+[project.scripts]
+pdfua = "pdfua.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pdfua = ["web/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

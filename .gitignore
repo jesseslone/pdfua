@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+dist/
+build/
+*.egg-info/
+.local/
+.worktrees/
+.env
+docker/trusted_certs.crt
+test_input/
+test_output/
+data/
+
+# local fonts (only the README is tracked)
+fonts/*
+!fonts/README.md
+
+# docker compose working folder
+work/
+log/

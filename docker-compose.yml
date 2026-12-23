@@ -1,0 +1,25 @@
+# Usage:  docker compose run --rm pdfua tag /work/in --out /work/out
+# Put PDFs in ./work/in; results land in ./work/out. Settings come from .env.
+services:
+  pdfua:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: pdfua:latest
+    env_file:
+      - .env
+    volumes:
+      - ./work:/work
+      # The work log: what was fixed, when and with which version. Private to this computer.
+      - ./log:/log
+      # Fonts for embedding (PDF/UA requires every font embedded), read-only. The host's own
+      # font folders give PDFs the real fonts they name; nothing is copied into the image.
+      # setup.sh / setup.ps1 copies them into ./fonts/system. To mount folders instead, set
+      # PDFUA_HOST_FONTS_1..3 in .env (see .env.example); unset ones mount ./fonts.
+      - ${PDFUA_HOST_FONTS_1:-./fonts}:/fonts/host1:ro
+      - ${PDFUA_HOST_FONTS_2:-./fonts}:/fonts/host2:ro
+      - ${PDFUA_HOST_FONTS_3:-./fonts}:/fonts/host3:ro
+      - ./fonts:/fonts/local:ro
+    # A model server on this machine is reachable as host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
