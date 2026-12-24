@@ -30,6 +30,8 @@ IMPROVED = [
     ("0.3.0", "numbered footnotes are footnotes, and lists, tables and sentences continue past them to the next page", lambda r: True),
     ("0.3.0", "text and tables that are only pictures on a page are read; titles of tables and figures are captions", lambda r: True),
     ("0.3.0", "passages in another language are marked with it; heading levels follow the print more closely, on scans too", lambda r: True),
+    ("0.3.1", "pages that lie sideways or upside down are read, and open, the right way up", lambda r: True),
+    ("0.3.1", "form fields stand next to their own label; a link over two lines is one link; column heads below a table's title row are heads", lambda r: True),
 ]
 
 

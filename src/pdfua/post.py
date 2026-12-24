@@ -496,3 +496,40 @@ def titles_of_objects(pages):
         if gone:
             els[:] = [e for e in els if id(e) not in gone]
     return n
+
+
+def table_heads(els):
+    """Which rows of a table are its head. The title printed as the first row is often called the only
+    head row, with the column names left among the data; names split over two rows ("Current
+    assessment" over "Likelihood", "Impact") are one head; and a first row with nothing in it is none."""
+    filled = lambda row: [i for i, c in enumerate(row) if str(c).strip()]
+    for e in els:
+        rows = e.get("rows")
+        if e.get("role") != "Table" or not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
+            continue
+        try:
+            head = int(e.get("header_rows") or 0)
+        except (TypeError, ValueError):
+            continue
+        if len(rows) > 1 and rows[0] and not filled(rows[0]) and filled(rows[1]):
+            rows = e["rows"] = rows[1:]
+            head = e["header_rows"] = max(0, head - 1)
+        nc = max((len(r) for r in rows), default=0)
+        if head != 1 or nc < 3 or len(rows) < 4 or filled(rows[0]) != [0]:
+            continue
+        names, data = rows[1] + [""] * (nc - len(rows[1])), [r + [""] * (nc - len(r)) for r in rows[2:]]
+        if len(filled(names)) < 0.7 * nc or any(re.search(r"\d", str(c)) or len(str(c).split()) > 6 for c in names):
+            continue
+        # names stand over something of another kind: blanks to fill in, numbers, longer text
+        other = sum(sum(not str(r[c]).strip() or bool(re.search(r"\d", str(r[c]))) or len(str(r[c])) > 2 * len(str(names[c])) + 5
+                        for r in data) > len(data) / 2 for c in filled(names))
+        if other < len(filled(names)) / 2:
+            continue
+        head = 2
+        gaps = [c for c in range(nc) if c not in filled(names)]
+        under = filled(data[0])
+        if len(under) >= 2 and len(data) > 1 and under[0] > 0 and gaps and set(under) <= set(gaps) | {gaps[0] - 1} and \
+                not any(re.search(r"\d", str(data[0][c])) for c in under):
+            head = 3
+        e["header_rows"] = head
+    return els

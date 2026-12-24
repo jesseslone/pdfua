@@ -7,6 +7,7 @@ rotated) page, y growing downward, the way the page is seen and rendered for the
 from __future__ import annotations
 
 import ctypes
+import math
 import re
 import io
 from dataclasses import dataclass
@@ -86,6 +87,86 @@ class Rect:
         return self.x0 <= x <= self.x1 and self.y0 <= y <= self.y1
 
 
+# ------------------------------------------------------------------ which way up
+def _print_direction(img) -> int:
+    """How far (0, 90, 180, 270 clockwise) a grey picture of a page must be turned for its print to be
+    upright; 0 when that is not clear. Lines of print make stripes; across them, more strokes stand up
+    from the small letters (b, d, h, k, l, t, capitals) than hang down (g, p, q, y)."""
+    from PIL import Image
+
+    def rows(im):
+        w, px = im.width, im.point(lambda v: 1 if v < 140 else 0).tobytes()
+        return [sum(px[k:k + w]) for k in range(0, len(px), w)]
+
+    def stripes(v):  # how sharply ink changes from one row to the next
+        total = sum(v)
+        return sum((a - b) ** 2 for a, b in zip(v, v[1:])) / total ** 2 * len(v) if total else 0
+
+    def lean(im):
+        """(lines that lean up, lines that lean down) among the lines of print."""
+        up = down = 0
+        step = max(40, im.width // 8)  # in narrow strips: the lines of two columns seldom stand level
+        for x in range(0, im.width - step + 1, step):
+            v, top = rows(im.crop((x, 0, x + step, im.height))), None
+            for y, n in enumerate(v + [0]):
+                if n and top is None:
+                    top = y
+                elif not n and top is not None:
+                    line, top = v[top:y], None
+                    if not 8 <= len(line) <= 40:
+                        continue
+                    peak = max(line)
+                    full = [i for i, k in enumerate(line) if k >= 0.45 * peak]
+                    over, under = full[0], len(line) - 1 - full[-1]
+                    up += over > under + 1
+                    down += under > over + 1
+        return up, down
+
+    def straight(im):
+        """(stripes, picture) at the small angle where its lines lie most level: sheets go in askew."""
+        small = im.resize((max(1, im.width // 2), max(1, im.height // 2)))
+        level = lambda t: stripes(rows(small.rotate(t, fillcolor=255)))
+        t = max((k / 2 for k in range(-8, 9)), key=level)
+        t = max((t - 0.25, t, t + 0.25), key=level)
+        return level(t), im.rotate(t, Image.Resampling.BILINEAR, fillcolor=255) if t else im
+
+    img = img.convert("L")
+    (a, level), (b, side) = straight(img), straight(img.transpose(Image.Transpose.ROTATE_270))  # and turned by 90
+    if max(a, b) < 2 * min(a, b):
+        return 0
+    base, im = (0, level) if a > b else (90, side)
+    up, down = lean(im)
+    if up + down < 12 or max(up, down) < 3 * min(up, down):
+        return 0
+    return base if up > down else base + 180
+
+
+def reading_turn(page) -> int:
+    """How far a page must be turned clockwise, beyond its own rotation, to be read upright: a table set
+    sideways on an upright page, a sheet that went through the scanner on its side. The file keeps
+    showing the page as it does; only our reading of it is turned."""
+    tp = page.get_textpage()
+    try:
+        n = tp.count_chars()
+        count = {}
+        for i in range(0, n, max(1, n // 1500)):
+            u = raw.FPDFText_GetUnicode(tp.raw, i)
+            if u > 32 and not raw.FPDFText_IsGenerated(tp.raw, i):
+                deg = round(math.degrees(raw.FPDFText_GetCharAngle(tp.raw, i)) / 90) * 90 % 360
+                count[deg] = count.get(deg, 0) + 1
+    finally:
+        tp.close()
+    letters = sum(count.values())
+    if letters >= 50:
+        way = max(count, key=count.get)
+        # the angle runs with the clock, on the page before its own rotation
+        return (-way - page.get_rotation()) % 360 if count[way] >= 0.8 * letters else 0
+    if letters >= 5 or not any(o.type == raw.FPDF_PAGEOBJ_IMAGE for o in page.get_objects(max_depth=3)):
+        return 0
+    w, h = page.get_size()
+    return _print_direction(page.render(scale=min(100 / 72, 1600 / max(w, h, 1))).to_pil())
+
+
 # ------------------------------------------------------------------ pages
 class Page:
     @_locked
@@ -93,7 +174,8 @@ class Page:
         self.number = number
         self._page = doc[number]
         l, b, r, t = self._page.get_cropbox()
-        self.rotation = self._page.get_rotation() % 360
+        self.turn = reading_turn(self._page)
+        self.rotation = (self._page.get_rotation() + self.turn) % 360
         w, h = r - l, t - b
         m = Matrix(1, 0, 0, -1, -l, t)  # unrotated, top-left origin
         if self.rotation == 90:
@@ -113,7 +195,7 @@ class Page:
     def png(self, dpi=150) -> bytes:
         # a poster or plan sheet is scaled down: the model shrinks it anyway, and memory is finite
         scale = min(dpi / 72, 4000 / max(self.rect.width, self.rect.height, 1))
-        img = self._page.render(scale=scale, rotation=0).to_pil()
+        img = self._page.render(scale=scale, rotation=self.turn).to_pil()
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
@@ -122,7 +204,7 @@ class Page:
     def ink(self, r: "Rect", dpi=50) -> float:
         """Share of dark pixels inside r (page space, top-left origin)."""
         sc = dpi / 72
-        img = self._page.render(scale=sc, rotation=0).to_pil().convert("L")
+        img = self._page.render(scale=sc, rotation=self.turn).to_pil().convert("L")
         box = (int(r.x0 * sc), int(r.y0 * sc), int(r.x1 * sc) + 1, int(r.y1 * sc) + 1)
         px = list(img.crop(box).getdata())
         return sum(v < 160 for v in px) / len(px) if px else 0.0
@@ -133,7 +215,7 @@ class Page:
         fonts to ask. From the top of the capitals to the line the letters stand on, as points of type."""
         sc = min(200 / 72, 4000 / max(self.rect.width, self.rect.height, 1))
         if self._gray is None:
-            self._gray = self._page.render(scale=sc, rotation=0).to_pil().convert("L")
+            self._gray = self._page.render(scale=sc, rotation=self.turn).to_pil().convert("L")
         im = self._gray
         x0, y0 = max(0, int((r.x0 - 4) * sc)), max(0, int((r.y0 - 6) * sc))
         x1, y1 = min(im.width, int((r.x1 + 4) * sc)), min(im.height, int((r.y1 + 6) * sc))
@@ -224,6 +306,10 @@ class Page:
         flush()
         if line_words:
             lines.append(line_words)
+        if self.rotation and len(lines) > 2:  # on a turned page PDFium can list the lines from the bottom up
+            tops = [min(w[1] for w in ln) for ln in lines]
+            if sum(b < a for a, b in zip(tops, tops[1:])) > 0.7 * (len(tops) - 1):
+                lines.reverse()
         block, lno, last = 0, 0, None
         for ln in lines:
             x0 = min(w[0] for w in ln)

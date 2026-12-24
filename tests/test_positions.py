@@ -370,3 +370,13 @@ def test_a_word_drawn_twice_stays_with_its_twin():
             return [(100 + 60 * k, 700, 150 + 60 * k, 712, w, n, 0, k) for n in (0, 1) for k, w in enumerate(ws)]
     els = [{"role": "Figure", "bbox": [0, 600, 1000, 1000], "alt": "racks"}, {"role": "P", "text": "In addition the archive hosts other data"}]
     assert {lab for _, lab, _ in tag.Assigner(Page(), els).words} == {1}
+
+
+def test_sideways_text_is_read_along_its_own_lines():
+    # two lines of two pieces each, set up the page: the first line stands left, its end higher up
+    up = [(0, 100, 700), (1, 100, 600), (2, 114, 700), (3, 114, 600)]
+    item = lambda t, turn: (*t, None, None, False, 9, False, 12, turn)
+    assert tag.reading_order([item(t, -1) for t in up]) == [0, 1, 2, 3]
+    down = [(0, 500, 80), (1, 500, 200), (2, 486, 80), (3, 486, 200)]
+    assert tag.reading_order([item(t, 1) for t in down]) == [0, 1, 2, 3]
+    assert tag.reading_order([item(t, 0) for t in up]) == [1, 3, 0, 2]  # upright text goes by its lines

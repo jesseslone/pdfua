@@ -35,10 +35,12 @@ seems to have hidden body text as a header or footer, when the model's reply was
 less than 90% of the text could be matched. It
 also lists shorter pieces it left out as decoration. It will not catch every mistake. If a page cannot be read at all, the document fails and no file is written.
 
-Known weak spots, worth a look when your documents have them: fillable forms with several fields to a
-line (a field can be read under its neighbour's label), checkboxes whose own names don't say what they
-stand for, tables with a title row or several header rows, mathematics inside sentences, and text
-printed sideways.
+Known weak spots, worth a look when your documents have them: crowded fillable forms (check that
+each field is read next to its own label), tables with several header rows, and mathematics (a piece
+of a displayed formula can be read again in the sentence beside it).
+
+A page that lies sideways or upside down is turned so that it opens upright; the report names it. PDF has
+one rotation setting for screen and paper, so check how it prints if that matters.
 
 ## How it works
 

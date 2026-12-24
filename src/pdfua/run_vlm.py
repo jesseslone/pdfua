@@ -309,6 +309,8 @@ def _run_doc(d, pdf, variant, outdir, progress):
                 prev = None
             if src == out and (not isinstance(prev, dict) or prev.get("source") != src_id):
                 prev = None  # another file's reading under the same name
+            elif src == out and prev.get("turn", 0) != page.turn:
+                prev = None  # read from a picture that lay another way: its positions do not fit
         if prev is not None and src == out and i > 0 and not prev.get("alone") and \
                 of_previous_page(parse(prev["content"]), page, d[i - 1], prev_els):
             prev = None  # saved by a version that did not check
@@ -390,7 +392,7 @@ def _run_doc(d, pdf, variant, outdir, progress):
             continue
         failed_in_a_row = 0
         _save(out, source=src_id, secs=round(time.time() - t, 1), usage=usage,
-              **({"alone": True} if alone else {}), content=c)
+              **({"alone": True} if alone else {}), **({"turn": page.turn} if page.turn else {}), content=c)
         els = parse(c) or []
         prev_tail = json.dumps(els[-4:], ensure_ascii=False)
         prev_els = els

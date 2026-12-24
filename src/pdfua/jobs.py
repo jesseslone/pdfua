@@ -130,6 +130,8 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
         push(st)
         st["stats"] = tag.run(pdf, pages_dir, dest, lang)
         st["stats"]["headings_reviewed"] = reviewed
+        if turned := st["stats"].get("pages_turned"):
+            st["notes"].append(f"turned upright: {_page_list(turned)}, which lay sideways or upside down")
         if short := st["stats"].get("hidden_short_text"):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])

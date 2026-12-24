@@ -62,7 +62,7 @@ def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True):
                 away = set(run_vlm.copied(e, doc[i], doc[i - 1]))  # transcribed from the page before
                 e = [x for k, x in enumerate(e) if k not in away]
             els = post.clean(t, e) if (t and e) else post.repair(None, e or [])
-        pages.append(post.columns_in_turn([e for e in els if isinstance(e, dict)]))
+        pages.append(post.table_heads(post.columns_in_turn([e for e in els if isinstance(e, dict)])))
     post.one_title(pages)
     post.titles_of_objects(pages)
     post.relevel(pages)
@@ -110,11 +110,12 @@ def page_titles(pages, pdf, least=5):
             if str(e.get("role")).lower() != "artifact" or str(e.get("kind") or "").lower() != "header":
                 continue
             t = toks(e)
-            if not 2 <= len(t) <= 10 or sum(map(len, t)) < 6:
+            if not 1 <= len(t) <= 10 or sum(map(len, t)) < 6:
                 continue
             rivals = [toks(x) for j, o in enumerate(pages) for x in o if x is not e
                       and re.fullmatch(r"artifact|h[1-6]", str(x.get("role")).lower())]
-            if not any(r and (post._f1(t, r) >= 0.6 or post._contains(r, t)) for r in rivals):
+            # a single word ("IDENTIFY") may well be part of other headings
+            if not any(r and (post._f1(t, r) >= 0.6 or len(t) > 1 and post._contains(r, t)) for r in rivals):
                 found.append((k, e))
     if not found:
         return 0
@@ -125,10 +126,21 @@ def page_titles(pages, pdf, least=5):
         for t, s, *_ in sp:
             sizes[s] = sizes.get(s, 0) + len(t)
     body = max(sizes, key=sizes.get) if sizes else None
+    alike = {}  # what headings of each print size are elsewhere
+    for k, els in enumerate(pages if found else []):
+        for x in els:
+            if re.fullmatch(r"H[1-6]", str(x.get("role"))):
+                alike.setdefault(headings._style(doc[k], x, spans[k])[0], []).append(x["role"])
     for k, e in found:
-        size, _ = headings._style(doc[k], e, spans[k])
-        if size and body and size >= 1.4 * body:
-            e["role"] = "H2" if any(x.get("role") == "H1" for o in pages for x in o) else "H1"
+        t = toks(e)
+        if len(t) > 1:
+            size, _ = headings._style(doc[k], e, spans[k])
+        else:  # the word itself, where it is printed largest
+            size = max((s for w, s, *_ in spans[k] if post._t(w) == t), default=None)
+        if size and body and size >= (1.4 if len(t) > 1 else 1.8) * body:
+            same = alike.get(size, [])
+            e["role"] = max(sorted(same), key=same.count) if same else \
+                "H2" if any(x.get("role") == "H1" for o in pages for x in o) else "H1"
             e.pop("kind", None)
             n += 1
     return n
@@ -670,6 +682,46 @@ def _with_soft_hyphen(operands, op, wide):
     return [(operands, op)]
 
 
+def _broken_addresses(words, ws, known, least=12):
+    """{word: the word it goes on from} for long words (web addresses) that stand on several lines and
+    are one word in the model's text. Their first piece becomes the whole in ws, the others match nothing."""
+    from difflib import SequenceMatcher
+    long, tails = [t for t in known if len(t) >= least], {}
+
+    def below(k):
+        """The word after k when it opens the next line. By position: a line that ends in a hyphen has
+        the same line number as the one after it."""
+        if k + 1 >= len(words) or ws[k + 1] == "\x00":
+            return None
+        a, b = words[k], words[k + 1]
+        return k + 1 if 0.5 < (b[1] - a[1]) / max(a[3] - a[1], 1) < 2.5 else None
+
+    for k in range(len(words)):
+        if len(ws[k]) < 3 or ws[k] == "\x00" or below(k) is None or not re.search(r"/|www|\w\.\w", words[k][4]):
+            continue
+        want = [t for t in long if len(t) > len(ws[k]) and t.startswith(ws[k])]
+        joined, parts, at = ws[k], [], k
+        while want and len(parts) < 6:
+            j = below(at)  # None also when more words follow on the line: the address ended there
+            if j is None:
+                break
+            joined += ws[j]
+            parts.append(j)
+            # the model may misread a letter or two of a long address
+            near = [(t == joined, SequenceMatcher(None, joined, t, autojunk=False).ratio(), t)
+                    for t in want if abs(len(t) - len(joined)) <= 0.1 * len(t)]
+            _, like, whole = max(near, default=(False, 0, None))  # of two much alike, the closer one
+            if like >= 0.93:
+                ws[k] = whole
+                for j in parts:
+                    ws[j] = "\x00"
+                    tails[j] = k
+                break
+            want = [t for t in want if len(t) > len(joined)]
+            at = j
+    return tails
+
+
 class Assigner:
     """Maps a point in PDF user space to an element index (or artifact / orphan).
 
@@ -723,8 +775,10 @@ class Assigner:
                     caps[k] = j
                     ws[j] = ws[k] + ws[j]
                     ws[k] = "\x00"  # matches no token
+        # A web address broken over lines is one long word to the model: align it joined, or its last
+        # line falls to whatever stands below
+        tails = _broken_addresses(words, ws, set(seq))
         # A word hyphenated across lines ("mis-" / "sion") is one word to the model: align it joined
-        tails = {}
         for k, w in enumerate(words):
             if w[4].endswith("-") and len(w[4]) > 2 and ws[k] != "\x00":
                 same = [v for v in words if v[5:7] == w[5:7] and v[0] > w[0]]
@@ -1254,6 +1308,8 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                         break
                     lead -= float(v) / 1000 * fsize * th
             x, y = apply(m, lead, 0)
+            a, b = Point(*apply(m, 0, 0)) * assign.tm, Point(*apply(m, 1, 0)) * assign.tm
+            turn = 0 if abs(b.y - a.y) <= 2 * abs(b.x - a.x) else 1 if b.y > a.y else -1  # set down or up the page
             assign.size = abs(fsize * (m[3] if m[3] else m[1]))  # rendered size: picks a drop cap's box
             kind, idx = assign(x, y)
             off = Point(x, y) * assign.tm
@@ -1342,7 +1398,7 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                             tk2 += 0.25  # a sign: no word of its own was matched
                         mcid_sink.append((i2, mcid, fp2.x, fp2.y, tk2,
                                           assign.cell_of.get(round(tk2)) if tk2 is not None else None,
-                                          False, len(txt.strip()), False, assign.size))
+                                          False, len(txt.strip()), False, assign.size, turn))
                         last_el = i2
                         mcid += 1
                         stats["text_tagged"] += 1
@@ -1361,7 +1417,7 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                     out.extend(_with_soft_hyphen(*piece, not fwidths) if soft and arr is parts[-1][1] else [piece])
                     out.append(([], Operator("EMC")))
                     n_chars = sum(len(bytes(v).strip()) for v in arr if isinstance(v, pikepdf.String))
-                    mcid_sink.append((idx, mcid, fp2.x, fp2.y, None, None, math_font, n_chars, False, assign.size))
+                    mcid_sink.append((idx, mcid, fp2.x, fp2.y, None, None, math_font, n_chars, False, assign.size, turn))
                     last_el = idx
                     mcid += 1
                     stats["text_tagged"] += 1
@@ -1393,7 +1449,7 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                     tk += 0.25
                 mcid_sink.append((idx, mcid, at[0] if at else fp.x, at[1] if at else fp.y, tk,
                                   assign.cell_of.get(round(tk)) if tk is not None else None,
-                                  math_font, len(raw.strip()), numeric, assign.size))
+                                  math_font, len(raw.strip()), numeric, assign.size, turn))
                 last_el = idx
                 mcid += 1
                 stats["text_tagged"] += 1
@@ -1554,6 +1610,8 @@ def build_table(e, ms, parent, elem, pg, pmap, into=None):
         # a header label followed by empty cells, over a row that fills them, spans those columns
         # (the model writes "Total", "", "" over Receipts / Outlays / Surplus)
         row = rows[r] + [""] * (nc - len(rows[r]))
+        if c == 0 and r < hdr and nc > 1 and str(row[0]).strip() and not any(str(x).strip() for x in row[1:]):
+            return nc  # the table's title, over all of it
         if r >= hdr - 1 or not str(row[c]).strip():
             return 1
         below = rows[r + 1] + [""] * (nc - len(rows[r + 1]))
@@ -1620,7 +1678,26 @@ FIELD_PROMPT = """The picture is one page of a form. Each fillable field has a r
 Reply with JSON only: {"1": "name", "2": "name"}. Leave out a number when nothing on the page names it."""
 
 
-def field_names_seen(page, rects) -> dict:
+SAME_NAME_PROMPT = """The picture is one page of a form. Some of its fields share a name, so someone who cannot see the page cannot tell them apart. Each of these fields has a red box with a number:
+{names}
+For each number, say which one it is: the heading of the group or section it stands in, the person or number printed at its row, or for a check box the words beside it. Copy words that are printed on the page, at most 12, without the field's own name.
+Reply with JSON only: {{"1": "which one", "2": "which one"}}. Leave out a number when nothing on the page tells."""
+
+
+def which_field(page, rects, names) -> dict:
+    """{index: words} that tell fields with the same name apart, read by the vision model. Only words
+    printed on the page count, and only when they stand level with the field or above it."""
+    listed = "\n".join(f"{i}: {n}" for i, n in enumerate(names, 1))
+    got = field_names_seen(page, rects, SAME_NAME_PROMPT.format(names=listed))
+    parts, out = lambda t: re.findall(r"\w+", t.lower()), {}
+    printed = [(w[1], parts(w[4])) for w in page.words()]
+    for i, t in got.items():
+        if i < len(rects) and set(parts(t)) <= {p for y, ps in printed if y <= rects[i].y1 for p in ps}:
+            out[i] = re.sub(r"[\s:]+$", "", t)
+    return out
+
+
+def field_names_seen(page, rects, prompt=FIELD_PROMPT) -> dict:
     """{index: name} for the form fields at rects (page space, y down), read by the vision model from
     a picture of the page with the fields numbered."""
     import base64
@@ -1636,7 +1713,7 @@ def field_names_seen(page, rects) -> dict:
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-    reply, _ = run_vlm.call([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": FIELD_PROMPT}])
+    reply, _ = run_vlm.call([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": prompt}])
     m = re.search(r"\{.*\}", re.sub(r"<think>.*?</think>", "", reply or "", flags=re.S), re.S)
     try:
         got = json.loads(m.group(0)) if m else {}
@@ -1649,6 +1726,17 @@ def field_names_seen(page, rects) -> dict:
 def _choice(widget) -> bool:
     """One of several buttons of a group: the group has the name, each button stands for a choice."""
     return "/T" not in widget and "/Parent" in widget
+
+
+def _same_named(pg) -> set:
+    """The fields of a page (objgen) that share their name with another field: "Name" for each of
+    four people, or a page of check boxes all called "Tick here"."""
+    by = {}
+    for a in pg.obj.get("/Annots", []):
+        if isinstance(a, pikepdf.Dictionary) and a.get("/Subtype") == "/Widget" and not int(a.get("/F", 0)) & 2 and \
+                not _choice(a) and str(a.get("/TU", "")).strip():
+            by.setdefault(re.sub(r"[\W_]+", " ", str(a.TU)).strip().lower(), set()).add(a.objgen)
+    return {g for v in by.values() if len(v) > 1 for g in v}
 
 
 def fields_to_name(pg) -> bool:
@@ -1664,6 +1752,19 @@ def better_labels(pdf, fpages, labels, progress=None) -> int:
     from . import run_vlm
     n = 0
     for pno, pg in enumerate(pdf.pages):
+        twice = _same_named(pg)
+        if twice:
+            same = [a for a in pg.obj.Annots if a.objgen in twice and (pno, a.objgen) in labels.rects]
+            try:
+                which = which_field(fpages[pno], [labels.rects[(pno, a.objgen)] for a in same],
+                                    [re.sub(r"[\s:]+$", "", str(a.TU)) for a in same])
+            except run_vlm.NotConfigured:
+                return n
+            except Exception:  # noqa: BLE001 - the author's names still serve
+                which = {}
+            for i, words in which.items():
+                labels.which[(pno, same[i].objgen)] = words
+                n += 1
         if not fields_to_name(pg):
             continue
         ws = [a for a in pg.obj.Annots if isinstance(a, pikepdf.Dictionary) and a.get("/Subtype") == "/Widget"
@@ -1697,11 +1798,36 @@ def field_name(widget, label) -> bool:
     return True
 
 
+def _tell_apart(pg, pno, labels) -> int:
+    """Fields with the same name keep it and add what tells them apart ("Name: Primary contact"); those
+    still alike get a number, in the order of the page. Returns how many names changed."""
+    which, twice = getattr(labels, "which", {}), _same_named(pg)
+    same = [a for a in pg.obj.get("/Annots", []) if isinstance(a, pikepdf.Dictionary) and a.objgen in twice]
+    if not any((pno, a.objgen) in which for a in same):
+        return 0
+    plain = lambda t: re.sub(r"[\W_]+", " ", t).strip().lower()
+    names = {}
+    for a in same:
+        own, more = re.sub(r"[\s:]+$", "", str(a.TU)), which.get((pno, a.objgen), "")
+        names[a.objgen] = own if not more or plain(more) == plain(own) else more if plain(own) in plain(more) else f"{own}: {more}"
+    rects = getattr(labels, "rects", {})
+    at = lambda a: (rects[(pno, a.objgen)].y0, rects[(pno, a.objgen)].x0) if (pno, a.objgen) in rects else (0, 0)
+    count = {}
+    for a in sorted(same, key=at):
+        name = names[a.objgen]
+        if sum(plain(v) == plain(name) for v in names.values()) > 1:
+            count[plain(name)] = count.get(plain(name), 0) + 1
+            name += f" ({count[plain(name)]})"
+        a.TU = String(name)
+    return len(same)
+
+
 def name_fields(pdf, labels) -> int:
     """Names for form fields (see field_name). The buttons of a group share the group's name, so each
     also says which choice it is; a group named with a stray sentence is named after its choices."""
     n, groups = 0, {}
     for pno, pg in enumerate(pdf.pages):
+        n += _tell_apart(pg, pno, labels)
         for a in pg.obj.get("/Annots", []):
             if not isinstance(a, pikepdf.Dictionary) or a.get("/Subtype") != "/Widget":
                 continue
@@ -1778,39 +1904,115 @@ def _goes_to(a):
     return None if t is None else t.unparse() if isinstance(t, pikepdf.Object) else str(t)
 
 
-def _field_places(pg, pno, annot_text, mcid_xy, row):
+def _column_of(cell, r, xy, row):
+    """The cell of a table row in whose column a field stands, judged by where the text of each column
+    starts in the rows that have a cell for every column. None when that does not tell."""
+    tr = cell.P
+    t = tr.P
+    while str(t.get("/S")) != "/Table" and "/S" in t.get("/P", {}):
+        t = t.P
+    if str(t.get("/S")) != "/Table":
+        return None
+    rows, stack = [], [t]
+    while stack:
+        e = stack.pop()
+        if str(e.get("/S")) == "/TR":
+            rows.append(list(e.K))
+        else:
+            stack += [k for k in e.get("/K", []) if isinstance(k, pikepdf.Dictionary) and "/S" in k]
+    n = max(len(k) for k in rows)
+    if len(tr.K) != n:
+        return None
+    left = {}
+    for m, p in xy.items():
+        left[row[m].objgen] = min(p[0], left.get(row[m].objgen, 1e9))
+    full = [k for k in rows if len(k) == n]
+    starts = [min((left[k[c].objgen] for k in full if k[c].objgen in left), default=None) for c in range(n)]
+    if None in starts or any(b - a < 10 for a, b in zip(starts, starts[1:])):
+        return None
+    return tr.K[max((c for c in range(n) if starts[c] <= (r.x0 + r.x1) / 2), default=0)]
+
+
+def _field_places(pg, pno, annot_text, mcid_xy, row, said=None):
     """Where each form field on a page belongs, from the page itself: the marked text beside it (to the
-    left on its line; for a circle or box the nearest text on either side; else just above).
+    left on its line; for a circle or box the nearest text on either side; else just above). Text that
+    stands beside another field first belongs to that one.
+    said: {objgen of an element: its text}.
     {objgen: (element, its marked content to follow or None)}, in the order the fields are read."""
     rects = getattr(annot_text, "rects", {})
     xy = {m: p for m, p in (mcid_xy or {}).get(pno, {}).items() if m < len(row) and isinstance(row[m], pikepdf.Dictionary)}
-    found = []
+    boxes = {a.objgen: rects.get((pno, a.objgen)) for a in pg.obj.get("/Annots", [])
+             if isinstance(a, pikepdf.Dictionary) and a.get("/Subtype") == "/Widget"}
+    words = lambda t: set(re.findall(r"[^\W\d_]{3,}", str(t).lower()))
+    found, first = [], set()
     for a in pg.obj.get("/Annots", []):
-        r = rects.get((pno, a.objgen)) if isinstance(a, pikepdf.Dictionary) and a.get("/Subtype") == "/Widget" else None
+        r = boxes.get(a.objgen) if isinstance(a, pikepdf.Dictionary) else None
         if r is None or not xy:
             continue
+        kind = a.get("/FT") or (a.Parent.get("/FT") if "/Parent" in a else None)
+        box = _choice(a) or kind == "/Btn" and r.x1 - r.x0 <= 20 and r.y1 - r.y0 <= 20  # a circle or check box
 
         def far(m):
             x, y = xy[m]
-            if r.y0 - 1 <= y <= r.y1 + 1 and r.x0 - 3 <= x <= r.x1 and not _choice(a):
-                return (-1, abs(x - r.x0))  # printed inside the field's own box
-            if r.y0 - 3 <= y <= r.y1 + 7:  # on the field's own line
+            if r.y0 + min(4, 0.3 * (r.y1 - r.y0)) <= y <= r.y1 + 1 and r.x0 - 3 <= x <= r.x1 and not box:
+                return (-1, 0, abs(x - r.x0))  # printed inside the field's own box
+            if r.y0 + 2 <= y <= r.y1 + 7:  # on the field's own line
+                # with rows set close, the line above or below comes near too: the one level with the box wins
+                off = abs(y - 3.5 - (r.y0 + r.y1) / 2) // 5
                 if x <= r.x0 + 2:
-                    return (0, r.x0 - x + (12 if _choice(a) else 0))
-                return (0, x - r.x1) if _choice(a) and x - r.x1 < 30 else (2, x - r.x1)
-            if y < r.y0:  # above, preferring what stands over the field
-                return (1, (r.y0 - y) * 3 + abs(x - r.x0) / 4)
-            return (3, y - r.y1)
+                    return (0, off, r.x0 - x + (12 if box else 0))
+                return (0, off, x - r.x1) if box and x - r.x1 < 30 else (2, 0, x - r.x1)
+            if y < r.y0 + 2:  # above, preferring what stands over the field
+                return (1, 0, max(0, r.y0 - y) * 3 + abs(x - r.x0) / 4)
+            return (3, 0, y - r.y1)
         best = min(xy, key=far)
+        if far(best)[0] == 0 and xy[best][0] <= r.x0:
+            # fields between that text and this one, from the left
+            y = (r.y0 + r.y1) / 2
+            between = sorted((b.x0, b.x1) for g, b in boxes.items() if b is not None and g != a.objgen and
+                             b.y0 < y < b.y1 and b.x0 >= xy[best][0] - 3 and b.x1 <= r.x0 + 2)
+            over = [m for m in xy if xy[m][1] < r.y0 and r.x0 - 8 <= xy[m][0] <= r.x1 and
+                    str(row[m].get("/S")) not in ("/TD", "/TH")]
+            if between and over and str(row[best].get("/S")) not in ("/TD", "/TH"):
+                name = words(a.get("/TU", "") or annot_text.get((pno, a.objgen), ""))
+                has = lambda m: len(name & words((said or {}).get(row[m].objgen, "")))
+                named = [m for m in over if has(m) > has(best)]
+                if named:  # a column of blanks under its own heading
+                    best = max(named, key=lambda m: (has(m), xy[m][1], -abs(xy[m][0] - r.x0)))
+                elif r.x0 - between[-1][1] > 60:  # another column of the page
+                    best = max(over, key=lambda m: (round(xy[m][1]), xy[m][0]))
+        if far(best)[0] == 1:  # after the whole line above, not after its first piece
+            best = max((m for m in xy if row[m].objgen == row[best].objgen and abs(xy[m][1] - xy[best][1]) < 3),
+                       key=lambda m: xy[m][0])
+        elif box and xy[best][0] > (r.x0 + r.x1) / 2 and isinstance(row[best].get("/K"), Array):
+            # a check box stands before its words, not inside their sentence
+            kids = list(row[best].K)
+            at = next((i for i, k in enumerate(kids) if _mcid(k, pg) == best), None)
+            before = _mcid(kids[at - 1], pg) if at else None
+            if at == 0:
+                first.add(a.objgen)
+            elif before is not None and before in xy:
+                best = before
         found.append((round(r.y1 / 4), r.x0, a.objgen, row[best], best))
     found.sort(key=lambda f: f[:2])
-    cells = {}
+    cells, rows = {}, {}
     for _, _, g, el, m in found:
         if str(el.get("/S")) in ("/TD", "/TH"):
             cells.setdefault(el.objgen, []).append(g)
-    out = {}
+            rows.setdefault(el.P.objgen, []).append((g, el))
+    out, cols = {}, {}
+    for mine in rows.values():  # one field to a cell, each under the text of its own column
+        at = {g: _column_of(el, boxes[g], xy, row) for g, el in mine}
+        if None not in at.values() and len({c.objgen for c in at.values()}) == len(mine):
+            cols.update(at)
     for _, _, g, el, m in found:
         mine = cells.get(el.objgen)
+        if g in cols:
+            # before the words of its cell when it is printed before them ("___ months")
+            own = [k for k in xy if row[k].objgen == cols[g].objgen]
+            left = [k for k in own if xy[k][0] <= boxes[g].x0 + 2 or xy[k][1] < boxes[g].y0 + 2]
+            out[g] = (cols[g], max(left, key=lambda k: (xy[k][1], xy[k][0])) if left else FIRST if own else None)
+            continue
         if mine:
             # a row whose cells are blanks to fill in: one field for each empty cell after the label
             tds = list(el.P.K)
@@ -1823,9 +2025,12 @@ def _field_places(pg, pno, annot_text, mcid_xy, row):
                 out[g] = (free[mine.index(g)], None)
                 continue
         while str(el.get("/S")) in ("/Link", "/Span", "/Formula", "/Form") and "/S" in el.get("/P", {}):
-            el, m = el.P, None
-        out[g] = (el, m)
+            el, m, first = el.P, None, first - {g}
+        out[g] = (el, FIRST if g in first else m)
     return out
+
+
+FIRST = -1  # a field that stands before the words of its element
 
 
 def _put_field(host, after, el):
@@ -1840,7 +2045,7 @@ def _put_field(host, after, el):
         if isinstance(k, pikepdf.Dictionary):
             return k.get("/Type") == "/MCR" and int(k.MCID) == after
         return int(k) == after
-    at = next((i + 1 for i, k in enumerate(kids) if after is not None and same(k)), len(kids))
+    at = 0 if after == FIRST else next((i + 1 for i, k in enumerate(kids) if after is not None and same(k)), len(kids))
     while at < len(kids) and isinstance(kids[at], pikepdf.Dictionary) and kids[at].get("/S") == "/Form":
         at += 1
     kids.insert(at, el)
@@ -1848,7 +2053,83 @@ def _put_field(host, after, el):
     el.P = host
 
 
-def tag_annotations(pdf, doc_el, page_targets, annot_text, key, nums, mcid_xy=None, ptree=None):
+def _one_label(a, b, said=""):
+    """The words of a link that goes on on the next line: an address is joined as it is, and a word
+    broken with a hyphen is whole again when the text (said) has it so."""
+    a, b = a.rstrip(), b.lstrip()
+    cut = re.search(r"([^\W\d_]+)-$", a), re.match(r"[^\W\d_]+", b)
+    if all(cut) and re.search(rf"\b{cut[0][1]}{cut[1][0]}\b", said, re.I):
+        return a[:-1] + b
+    address = re.match(r"\W*(https?:|www\.|[\w-]+(\.[\w-]+)+/)", a, re.I) and not re.search(r"\s", a)
+    return a + ("" if address or a.endswith("-") else " ") + b
+
+
+def join_cut_links(pg, pno, annot_text, row, nums, named, blank=lambda m: False, said=""):
+    """A link broken at the end of a line is drawn as two boxes that lead to the same place. When
+    nothing stands between their words, they are one link: one element that holds both boxes.
+    named: the annotations whose Contents were made here; blank: whether a piece of marked content
+    shows nothing; said: the page's text. Returns how many boxes joined another."""
+    rects, n = getattr(annot_text, "rects", {}), 0
+    hosts = {}
+    for e in nums:
+        if isinstance(e, pikepdf.Dictionary) and e.get("/S") == "/Link" and "/Pg" in e and e.Pg.objgen == pg.obj.objgen:
+            hosts[e.P.objgen] = e.P
+
+    def boxes(e):
+        return [k.Obj for k in e.K if isinstance(k, pikepdf.Dictionary) and "/Obj" in k]
+
+    def worded(e):
+        return any(_mcid(k, pg) is not None for k in e.K)
+
+    def goes_on(a, b):
+        p, q = rects.get((pno, a.objgen)), rects.get((pno, b.objgen))
+        if p is None or q is None:
+            return False
+        h = max(p.y1 - p.y0, 1)
+        if abs(p.y1 - q.y1) < 0.4 * h:  # the same line, side by side
+            return -1 <= q.x0 - p.x1 < 0.5 * h
+        return 0 < q.y1 - p.y1 < 2.2 * h and q.x0 < p.x1  # the next line
+
+    for host in hosts.values():
+        kids, i = list(host.K) if isinstance(host.get("/K"), Array) else [], 0
+        while i + 1 < len(kids):
+            j = i + 1
+            while j + 1 < len(kids) and _mcid(kids[j], pg) is not None and blank(_mcid(kids[j], pg)):
+                j += 1  # a space drawn on its own
+            e, f, gap = kids[i], kids[j], kids[i + 1:j]
+            if not all(isinstance(k, pikepdf.Dictionary) and k.get("/S") == "/Link" for k in (e, f)):
+                i += 1
+                continue
+            a, b = boxes(e), boxes(f)
+            if not (a and b and worded(e) and worded(f) and _goes_to(a[-1]) is not None
+                    and _goes_to(a[-1]) == _goes_to(b[0]) and goes_on(a[-1], b[0])):
+                i += 1
+                continue
+            words = [k for x in (e.K, gap, f.K) for k in x if not (isinstance(k, pikepdf.Dictionary) and "/Obj" in k)]
+            for k in gap:
+                row[_mcid(k)] = e
+            objs = [k for x in (e, f) for k in x.K if isinstance(k, pikepdf.Dictionary) and "/Obj" in k]
+            e.K = Array(words + objs)
+            for k in words:
+                if isinstance(k, pikepdf.Dictionary) and "/S" in k:
+                    k.P = e
+            for m, x in enumerate(row):
+                if isinstance(x, pikepdf.Dictionary) and x.objgen == f.objgen:
+                    row[m] = e
+            for m, x in enumerate(nums):
+                if isinstance(x, pikepdf.Dictionary) and x.objgen == f.objgen:
+                    nums[m] = e
+            if all(x.objgen in named for x in a + b):
+                whole = String(_one_label(str(a[0].Contents), str(b[0].Contents), said))
+                for x in a + b:
+                    x.Contents = whole
+            del kids[i + 1:j + 1]
+            host.K = Array(kids)
+            n += 1
+    return n
+
+
+def tag_annotations(pdf, doc_el, page_targets, annot_text, key, nums, mcid_xy=None, ptree=None, fpages=None):
     """PDF/UA 7.18: every visible annotation sits in the structure tree through an OBJR.
     Links go in a Link element (with Contents), widgets in a Form element (field needs TU),
     anything else in an Annot element. Each is nested in the page element whose text holds
@@ -1859,8 +2140,10 @@ def tag_annotations(pdf, doc_el, page_targets, annot_text, key, nums, mcid_xy=No
         if not isinstance(annots, Array):
             continue
         targets = [(t, txt) for t, txt in page_targets.get(pno, []) if t.objgen in live]
-        places = _field_places(pg, pno, annot_text, mcid_xy, ptree[pno]) if ptree and pno < len(ptree) else {}
+        places = _field_places(pg, pno, annot_text, mcid_xy, ptree[pno],
+                               {t.objgen: txt for t, txt in targets}) if ptree and pno < len(ptree) else {}
         turn = {g: n for n, g in enumerate(places)}
+        made, named = [], set()
         for a in sorted((a for a in annots), key=lambda a: turn.get(a.objgen, -1) if isinstance(a, pikepdf.Dictionary) else -1):
             if not isinstance(a, pikepdf.Dictionary):
                 continue
@@ -1903,6 +2186,8 @@ def tag_annotations(pdf, doc_el, page_targets, annot_text, key, nums, mcid_xy=No
                     small = getattr(annot_text, "rects", {}).get((pno, a.objgen))
                     if mark and small is not None and small.y1 - small.y0 < 9:
                         label = "Footnote " + mark[1].translate(SUPER)
+                    if label:
+                        named.add(a.objgen)
                     a.Contents = String(label or (str(uri) if uri is not None else "Link"))
             elif sub == "/Widget":
                 role = "Form"
@@ -1933,7 +2218,19 @@ def tag_annotations(pdf, doc_el, page_targets, annot_text, key, nums, mcid_xy=No
             a.StructParent = key
             nums.append(key)
             nums.append(el)
+            made.append((len(nums) - 1, el))
             key += 1
+        if made and ptree and pno < len(ptree):
+            printed = fpages[pno].words() if fpages else None
+
+            def blank(m):
+                p = (mcid_xy or {}).get(pno, {}).get(m)
+                return p is not None and printed is not None and not any(
+                    w[0] - 0.5 <= p[0] < w[2] - 0.5 and w[1] <= p[1] <= w[3] + 1 for w in printed)
+            at, els = [n for n, _ in made], [e for _, e in made]
+            if join_cut_links(pg, pno, annot_text, ptree[pno], els, named, blank, " ".join(t for _, t in targets)):
+                for n, e in zip(at, els):
+                    nums[n] = e
     return key
 
 
@@ -2016,6 +2313,10 @@ def reading_order(items, tol=3.0):
     items: (mcid, x, y) with y down. Content-stream order is kept when positions are missing."""
     if not items or len(items[0]) < 3:
         return [it[0] for it in items]
+    turns = [it[9] if len(it) > 9 else 0 for it in items]
+    turn = max((1, -1), key=turns.count)
+    if turns.count(turn) > len(items) / 2:  # set sideways: its lines stand side by side, each read along the page
+        items = [(it[0], it[2] * turn, -it[1] * turn, *it[3:9]) for it in items]
     cols = _columns(items)
     if cols:
         return [m for c in cols for m in reading_order([(*it[:3], None, *it[4:]) for it in c], tol)]
@@ -2309,7 +2610,7 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
         ptree.append(pdf.make_indirect(arr))
         nums.append(ptree[-1])
     mcid_xy = {pno: {m[1]: (m[2], m[3]) for m in mc} for pno, mc in enumerate(per_page_mcids)}
-    next_key = tag_annotations(pdf, doc_el, page_targets, annot_text or {}, len(parent_tree), nums, mcid_xy, ptree)
+    next_key = tag_annotations(pdf, doc_el, page_targets, annot_text or {}, len(parent_tree), nums, mcid_xy, ptree, fpages)
     root.ParentTree = pdf.make_indirect(Dictionary(Nums=nums))
     root.ParentTreeNextKey = next_key
     pdf.Root.StructTreeRoot = root
@@ -2856,6 +3157,7 @@ class _Labels(dict):
         super().__init__()
         self.rects = {}
         self.seen = set()
+        self.which = {}
 
 
 def annot_labels(pdf, fpages):
@@ -2955,11 +3257,24 @@ def _run(a):
             Path(a.out).with_suffix(suffix).unlink(missing_ok=True)
 
 
+def turn_upright(pdf, src) -> list:
+    """Pages whose print lies on its side or upside down open the right way up: the page's rotation is
+    set, its content stays as it is. Returns their numbers."""
+    turned = []
+    with pdfpage.open_pdf(src) as doc:
+        for n, (page, pg) in enumerate(zip(doc, pdf.pages), 1):
+            if page.turn:
+                pg.obj.Rotate = page.rotation
+                turned.append(n)
+    return turned
+
+
 def _run_open(a, opened):
     src = Path(a.pdf)
     rep = Path(a.out).with_suffix(".~source.pdf")
     with pikepdf.open(src) as raw:  # qpdf rebuilds a broken xref that MuPDF refuses
         unwrapped = unwrap_text_forms(raw)
+        turned = turn_upright(raw, src)
         raw.save(rep)
     rdoc = pdfpage.open_pdf(rep)
     opened.append(rdoc)
@@ -3016,6 +3331,7 @@ def _run_open(a, opened):
                     or not els and fp.ink(Rect(0, 0, fp.rect.width, fp.rect.height)) > 0.005):
                 pages_empty.append(pno + 1)
     stats["pages_empty"] = pages_empty
+    stats["pages_turned"] = turned
     hidden, stats["hidden_short_text"] = hidden_body_text(pages, fdoc_pages_rects)
     stats["pages_hidden_text"] = [p for p in hidden if p not in pages_empty]
     from .docmeta import detect_lang, mark_passages, meta_title, pick_title
