@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-STAGES = ("queued", "reading", "tagging", "validating", "done", "failed")
+STAGES = ("queued", "reading", "checking", "tagging", "validating", "done", "failed")
 
 
 def verapdf(path: Path):
@@ -57,6 +57,12 @@ def problems(st, min_tagged=0.9):
     if s.get("pages_hidden_text"):
         out.append(f"text on {_page_list(s['pages_hidden_text'])} was taken for a header, footer or decoration "
                    "and is hidden from screen readers; check that it is")
+    if lost := s.get("words_not_heard"):
+        out.append("words on the page that a screen reader does not get: " + "; ".join(
+            f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in lost[:3]) + (f"; and {len(lost) - 3} more" if len(lost) > 3 else ""))
+    if s.get("letters_not_written", 0) > 20:
+        out.append(f"{s['letters_not_written']} letters on scanned pages are missing from the font for the text layer "
+                   "(a script such as Chinese or Arabic) and are not read")
     if st.get("partial"):
         out.append(f"the model's reply was cut off on {_page_list(st['partial'])}; text may be missing")
     cov = coverage(s)
@@ -65,6 +71,18 @@ def problems(st, min_tagged=0.9):
     if st.get("stage") == "done" and cov is None and not s.get("figures_with_image"):
         out.append("no text was found to tag")
     return out
+
+
+def _proofread(pdf, pages_dir, st):
+    """A second look at what will be read aloud. The file is still tagged if this fails."""
+    from . import pdfpage, proofread, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = proofread.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False, proofed=False), d)
+        if missed:
+            st["notes"].append(f"no second look at the reading order of {_page_list(missed)}: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - the pages stand as they were read
+        st["notes"].append(f"the reading order was not looked at a second time ({type(e).__name__})")
 
 
 def _review_headings(pdf, pages_dir, st):
@@ -125,6 +143,10 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             raise RuntimeError(f"{_page_list(got['errors'])} of {st['pages']} could not be read ({why}). "
                                "Nothing was written; run it again to read only what is missing")
         st["partial"] = got["partial"]
+        if os.environ.get("PDFUA_SECOND_LOOK", "1") != "0":
+            st["stage"] = "checking"
+            push(st)
+            _proofread(pdf, pages_dir, st)
         reviewed = _review_headings(pdf, pages_dir, st)
         st["stage"] = "tagging"
         push(st)
@@ -136,6 +158,9 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])
                 + (f"; and {len(short) - 5} more" if len(short) > 5 else ""))
+        if hushed := [(p, t) for p, what, t in st["stats"].get("proofread") or [] if what == "hush"]:
+            st["notes"].append("silenced as a page number, header or footer: " + "; ".join(f'page {p} "{t[:60]}"' for p, t in hushed[:5])
+                               + (f"; and {len(hushed) - 5} more" if len(hushed) > 5 else ""))
         for suffix in (".~source.pdf", ".~stage1.pdf"):
             p = dest.with_suffix(suffix)
             if p.exists():

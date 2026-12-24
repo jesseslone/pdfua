@@ -198,6 +198,7 @@ def test_a_lone_bullet_goes_with_the_line_it_opens():
     class Pg:
         rect = tag.Rect(0, 0, 600, 800)
         matrix = tag.pdfpage.Matrix(1, 0, 0, 1, 0, 0)
+        def chars(s): return []
         def words(s):
             return [(100, 100, 160, 112, "expertise", 0, 0, 0), (163, 100, 175, 112, "in:", 0, 0, 1),
                     (105, 114, 111, 126, "o", 0, 1, 0), (130, 114, 190, 126, "Project", 0, 1, 1), (193, 114, 260, 126, "management;", 0, 1, 2)]
@@ -232,6 +233,7 @@ def test_a_short_match_that_fills_the_gap_is_kept_when_its_box_is_off():
     class Pg:
         rect = tag.Rect(0, 0, 600, 1000)
         matrix = tag.pdfpage.Matrix(1, 0, 0, 1, 0, 0)
+        def chars(s): return []
         def words(s):
             return [(60 + 40 * k, 100 + 15 * n, 95 + 40 * k, 111 + 15 * n, w, 0, n, k) for n, t in enumerate(lines) for k, w in enumerate(['o'] + t.split())]
     els = [{"role": "LI", "text": t, "bbox": b} for t, b in zip(lines, ([50, 95, 900, 130], [50, 700, 900, 720], [50, 125, 900, 145]))]
@@ -249,11 +251,12 @@ def test_a_table_drawn_as_a_picture_gets_its_cells_and_a_real_one_does_not():
     class Pg:
         rect = tag.Rect(0, 0, 1000, 1000)
         def __init__(s, words): s.w = words
+        def chars(s): return []
         def words(s): return [(100 + 60 * k, 100, 150 + 60 * k, 112, w, 0, 0, k) for k, w in enumerate(s.w)]
-        def ink(s, r): return 0.1
+        def drawn(s, r): return 0.1
     e = {"role": "Table", "bbox": [90, 300, 900, 500], "rows": [["Risk", "Owner"], ["Flooding", "Facilities"]]}
     got = tag.missing_text_boxes(Pg("The register is shown below for this year".split()), [e])
-    assert [t for _, t in got] == ["Risk", "Owner", "Flooding", "Facilities"]
+    assert [t for _, t, _ in got] == ["Risk", "Owner", "Flooding", "Facilities"]
     # the same table as text, stored column by column, its box a little off
     assert tag.missing_text_boxes(Pg("Risk Flooding Owner Facilities".split()), [e]) == []
 
@@ -365,6 +368,7 @@ def test_a_word_drawn_twice_stays_with_its_twin():
         rect = tag.Rect(0, 0, 1000, 1000)
         matrix = None
 
+        def chars(s): return []
         def words(self):
             ws = "In addition the archive hosts other data".split()
             return [(100 + 60 * k, 700, 150 + 60 * k, 712, w, n, 0, k) for n in (0, 1) for k, w in enumerate(ws)]
@@ -380,3 +384,18 @@ def test_sideways_text_is_read_along_its_own_lines():
     down = [(0, 500, 80), (1, 500, 200), (2, 486, 80), (3, 486, 200)]
     assert tag.reading_order([item(t, 1) for t in down]) == [0, 1, 2, 3]
     assert tag.reading_order([item(t, 0) for t in up]) == [1, 3, 0, 2]  # upright text goes by its lines
+
+
+def test_a_label_beside_its_options_is_read_first_when_the_model_read_it_so():
+    # (id, x, y, place in the model's text): "Choose one:" stands level with the middle of three options
+    options = [(k + 1, 200, 100 + 14 * k, 3 + k) for k in range(3)]
+    assert tag.reading_order([options[0], (0, 60, 114, 0), *options[1:]]) == [0, 1, 2, 3]
+    # words that merely stand further left in a paragraph are no label
+    assert tag.reading_order([(1, 120, 100, 2), (0, 60, 114, 0), (2, 200, 114, 3), (3, 90, 128, 5)]) == [1, 0, 2, 3]
+    # without the model's word for it, by lines
+    assert tag.reading_order([options[0], (0, 60, 114, 9), *options[1:]]) == [1, 0, 2, 3]
+    # full items as a page gives them: (id, x, y, place, cell, mathematics, letters, numeric), a blank before each option
+    full = [(0, 82, 409, 43, None, False, 10, False), (1, 165, 402, 45, None, False, 0, False), (2, 170, 400, 45, None, False, 19, False),
+            (3, 165, 421, 46, None, False, 0, False), (4, 170, 419, 46, None, False, 12, False)]
+    assert tag.reading_order(full)[0] == 0
+    assert tag.reading_order([(*t[:5], True, *t[6:]) for t in full])[0] != 0  # a formula's parts are no label and options

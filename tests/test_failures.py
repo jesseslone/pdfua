@@ -38,6 +38,7 @@ def make_pdf(path, pages=1, extra="", sig=False):
 @pytest.fixture
 def model(monkeypatch):
     """Replace the endpoint: set .reply to a string, or to a function of the call number."""
+    monkeypatch.setenv("PDFUA_SECOND_LOOK", "0")  # its calls are counted in test_proofread
     class M:
         reply, calls = GOOD, 0
 
@@ -357,3 +358,12 @@ def test_a_reading_that_skipped_a_column_is_asked_again(monkeypatch, tmp_path):
     monkeypatch.setattr(run_vlm, "call", fail)
     r = run_vlm.run_doc(pdf, "v4", tmp_path, progress=lambda *a: None)
     assert not r["errors"] and "part" in json.loads((tmp_path / "a_p1.json").read_text())["content"]
+
+
+def test_what_the_second_look_silences_is_listed(tmp_path, model, monkeypatch):
+    monkeypatch.setenv("PDFUA_SECOND_LOOK", "1")
+    els = json.loads(GOOD)["elements"] + [{"role": "P", "text": "Page 7", "bbox": [450, 960, 550, 975]}]
+    n = len(els)
+    model.reply = lambda k: json.dumps({"elements": els}) if k == 1 else json.dumps({"say": [], "move": [], "hush": [n]})
+    st = jobs.process(make_pdf(tmp_path / "a.pdf"), tmp_path / "out")
+    assert any("silenced" in x and "Page 7" in x for x in st["notes"])

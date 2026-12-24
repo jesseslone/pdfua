@@ -66,6 +66,7 @@ def test_an_address_over_three_lines_stays_with_its_own_note():
         rect = tag.Rect(0, 0, 600, 800)
         matrix = tag.pdfpage.Matrix(1, 0, 0, 1, 0, 0)
 
+        def chars(s): return []
         def words(s):
             return (line(0, 100, "Refer", "to", "<www.census.gov/newsroom/") + line(1, 111, "blogs/research/2026/insights-")
                     + line(2, 122, "from-question-update.html>.") + line(3, 133, "For", "more", "see"))

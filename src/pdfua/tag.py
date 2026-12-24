@@ -21,6 +21,7 @@ import argparse
 import io
 import json
 import re
+import unicodedata
 import sys
 import threading
 from pathlib import Path
@@ -49,8 +50,11 @@ CLIP = {"W", "W*"}
 
 
 # ---------------------------------------------------------------- loading
-def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True):
-    from . import run_vlm
+_told = threading.local()  # what the steps of one document report; documents run side by side
+
+
+def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True, proofed: bool = True):
+    from . import proofread, run_vlm
     pages = []
     doc = pdfpage.open_pdf(pdf)
     for i in range(n):
@@ -73,12 +77,13 @@ def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True):
     read_running_text_once(pages)
     footnotes(pages)
     post.label_then_title(pages)  # after footnotes: a footnote between label and title is a Note by now
-    load_pages.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
+    _told.proofread = proofread.apply(pdf, runs, pages) if proofed else []
+    _told.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
     if reviewed:
-        load_pages.headings_changed += post.missing_outline(pages)
-        load_pages.headings_changed += headings.by_print(pages, pdf, down=not headings.reviewed(pdf, runs))
+        _told.headings_changed += post.missing_outline(pages)
+        _told.headings_changed += headings.by_print(pages, pdf, down=not headings.reviewed(pdf, runs))
         if not headings.reviewed(pdf, runs):
-            load_pages.headings_changed += headings.sentences(pages, pdf)
+            _told.headings_changed += headings.sentences(pages, pdf)
     return pages
 
 
@@ -388,15 +393,27 @@ def cell_boxes(e, r):
     return out
 
 
-def missing_text_boxes(page, els, share=0.25, prev_text=()):
-    """(box, text) for what is drawn as pixels on a page that also has real text: its box holds ink but
+def own_boxes(i, e, r) -> list:
+    """[(box, text, whose)] of element i's text for the invisible layer: one box, or one for each cell."""
+    if e.get("role") == "Table" and isinstance(e.get("rows"), list) and e["rows"]:
+        rows = [x if isinstance(x, list) else [x] for x in e["rows"]]
+        at = [(a, b) for a, row in enumerate(rows) for b, cell in enumerate(row) if str(cell).strip()]
+        return [(box, t, (i, a, b, 0)) for (box, t), (a, b) in zip(cell_boxes(e, r), at)]
+    t = text_of(e)
+    first = t.split()[:1]
+    label = str(e.get("role")) == "LI" and len(t.split()) > 1 and first and _is_marker(first[0], e.get("label"))
+    return [(r, t, (i, None, None, int(bool(label))))] if t.strip() else []
+
+
+def missing_text_boxes(page, els, share=0.25, prev_text=""):
+    """(box, text, whose) for what is drawn as pixels on a page that also has real text: its box holds ink but
     (almost) no text, and the page's text does not have its wording. It gets invisible text in its box."""
     words = page.words()
     if not _norm_words(" ".join(w[4] for w in words)):
         return []
     letters = lambda t: re.sub(r"[\W_]", "", str(t)).lower()  # noqa: E731
     have, out = letters("".join(w[4] for w in words)), []
-    for e in els:
+    for i, e in enumerate(els):
         role = str(e.get("role") or "")
         if role.lower() in ("figure", "formula", "artifact"):
             continue
@@ -406,7 +423,7 @@ def missing_text_boxes(page, els, share=0.25, prev_text=()):
             continue
         t = " ".join(str(c) for x in e["rows"] for c in (x if isinstance(x, list) else [x])) if table else text_of(e)
         said, ws = letters(t), _norm_words(t)
-        if r is None or r.is_empty or len(said) < 4 or re.search(r"[=^\\\\]|\w_\w", t) and not table:
+        if r is None or r.is_empty or len(said) < 4 or 100 * len(re.findall(r"[=^\\\\]|\w_\w", t)) > len(t) and not table:
             continue  # (mathematics is written one way in a reading and another in the file)
         # its wording, in pieces of twelve letters (all of it when shorter), somewhere on the page
         bits = [said[k:k + 12] for k in range(0, max(1, len(said) - 11), 6)]
@@ -420,11 +437,12 @@ def missing_text_boxes(page, els, share=0.25, prev_text=()):
             continue
         # the model sometimes repeats text from the page before (its context); and text that
         # is only pixels still leaves ink in its box
-        if prev_text and len(ws) >= 4 and sum(w in prev_text for w in ws) >= 0.8 * len(ws):
+        runs = [f" {' '.join(ws[k:k + 3])} " for k in range(len(ws) - 2)]
+        if prev_text and len(ws) >= 4 and sum(x in prev_text for x in runs) >= 0.8 * len(runs):
             continue
-        if page.ink(r) < 0.02:
+        if page.drawn(r) < 0.02:
             continue
-        out += cell_boxes(e, r) if table else [(r, t)]
+        out += own_boxes(i, e, r)
     return out
 
 
@@ -438,7 +456,7 @@ def definition_lists(pages, rdoc, min_run=2):
 
         def font_at(w):
             cx = [f for r, f in chars if w[0] - 0.5 <= (r.x0 + r.x1) / 2 <= w[2] + 0.5 and w[1] - 0.5 <= (r.y0 + r.y1) / 2 <= w[3] + 0.5]
-            return max(set(cx), key=cx.count) if cx else None
+            return max(dict.fromkeys(cx), key=cx.count) if cx else None
         cand = []
         for k, e in enumerate(els):
             r = rect_of(e, page) if e.get("role") == "P" else None
@@ -454,7 +472,7 @@ def definition_lists(pages, rdoc, min_run=2):
             if len(line) < 3:
                 continue
             fonts = [font_at(w) for w in line]
-            body = max(set(fonts[1:]), key=fonts[1:].count)
+            body = max(dict.fromkeys(fonts[1:]), key=fonts[1:].count)
             # the term: up to three leading words in another font than the line's own
             cut = next((j for j in range(1, min(4, len(line))) if fonts[j] == body), None)
             if cut is None or None in fonts[:cut] or any(f == body for f in fonts[:cut]) or len(t) - cut < 2:
@@ -508,7 +526,7 @@ def add_text_layers(pdf, rdoc, pages, replaced=None, overlaid=None, partial=None
         if not (stripped or overlay or needs_text_layer(page)) or not els or writer is None:
             # a page with a text layer can still show text that is only pixels (a scanned inset,
             # a pasted picture of a paragraph): what the model read there would vanish untagged
-            prev = set(_norm_words(" ".join(text_of(e) for e in pages[pno - 1]))) if pno else set()
+            prev = f" {' '.join(_norm_words(' '.join(text_of(e) for e in pages[pno - 1])))} " if pno else ""
             boxes = missing_text_boxes(page, els, prev_text=prev) if els and writer is not None else []
             if boxes:
                 writer.write(pg, page, boxes)
@@ -527,23 +545,20 @@ def add_text_layers(pdf, rdoc, pages, replaced=None, overlaid=None, partial=None
                 rects[k] = Rect(m, y0, page.rect.width - m, y1)
         boxes = []
         own = set() if stripped or overlay else _own_words(page)
-        for e, r in zip(els, rects):
+        for i, (e, r) in enumerate(zip(els, rects)):
             if r is None or r.is_empty:
                 continue
             said = _model_words([e]) - {""}
             if own and said and len(said & own) >= 0.8 * len(said):
                 continue  # real text already: a second, invisible copy would be read again
-            if e.get("role") == "Table" and isinstance(e.get("rows"), list) and e["rows"]:
-                boxes += cell_boxes(e, r)
-            elif str(e.get("role")).lower() != "figure":
-                t = text_of(e)
-                if t.strip():
-                    boxes.append((r, t))
+            if str(e.get("role")).lower() != "figure":
+                boxes += own_boxes(i, e, r)
         if boxes or not own:
             added.append(pno)
             writer.write(pg, page, boxes)
     if writer is not None:
         writer.finish()
+    _told.unwritten = writer.unwritten if writer else 0
     return added
 
 
@@ -565,7 +580,7 @@ def strip_marked(ops):
     for o, op in ops:
         n = str(op)
         if n in ("BDC", "BMC"):
-            kept.append(n == "BDC" and str(o[0]) == "/OC")
+            kept.append(n == "BDC" and str(o[0]) in ("/OC", pdfpage.OWN))
             if not kept[-1]:
                 continue
         elif n == "EMC":
@@ -601,6 +616,55 @@ def _norm(w):
 
 
 BULLETS = {"o", "•", "▪", "–", "■", "◦", "‣", "\uf0b7", "\uf0a7"}
+
+
+COUNTED = re.compile(r"\(?(?:\d+(?:\.\d+)*|[A-Za-z]|[ivxlcdm]+|[IVXLCDM]+)[.)]|\[\d+\]")
+
+
+def _is_marker(t, label="") -> bool:
+    """Whether a word at the start of a list item is its bullet, or the number or letter the model read there."""
+    if t in BULLETS or len(t) == 1 and unicodedata.category(t)[0] in "SCP" and t not in "\"'“”‘’«»([{¿¡$€£#&@":
+        return True
+    return bool(COUNTED.fullmatch(t)) and _norm(t) == _norm(str(label or ""))
+
+
+def list_markers(els, words, lab, tok, on_page) -> dict:
+    """{element: (box, text)} of the bullet, number or letter in front of each list item, as printed."""
+    first = {}
+    for k, i in enumerate(lab):
+        if i is not None and tok[k] is not None and str(els[i].get("role")) == "LI" and _norm(words[k][4]) \
+                and (i not in first or tok[k] < tok[first[i]]):
+            first[i] = k
+    out = {}
+    for i, k in first.items():
+        w = words[k]
+        if not _is_marker(w[4], els[i].get("label")):
+            left = [v for v in on_page if v[2] <= w[0] + 1 and _gap_after(v, w) < 45
+                    and min(v[3], w[3]) - max(v[1], w[1]) > 0.5 * min(v[3] - v[1], w[3] - w[1])]
+            w = max(left, key=lambda v: v[2], default=None)
+            if w is None or not _is_marker(w[4], els[i].get("label")):
+                continue
+        out[i] = (Rect(*w[:4]), w[4])
+    return out
+
+
+def _stands_in(box, p) -> bool:
+    """Whether text drawn from p is in this marker's box and on its line: the line above can reach into the box."""
+    return box.x0 - 1 <= p.x <= box.x1 + 0.5 and abs(p.y - box.y0 - 0.8 * box.height) <= 0.35 * box.height
+
+
+def list_numbering(labels) -> str:
+    """The ListNumbering value that says how these items are marked."""
+    first = labels[0]
+    if len(first) == 1 and not first.isalnum() or first == "o":
+        return "Circle" if first in "o◦○" else "Square" if first in "▪■□❑\uf0a7" else "Disc"
+    names = [re.sub(r"[^0-9A-Za-z]", "", t) for t in labels]
+    if names[0][:1].isdigit():
+        return "Decimal"
+    case = "Upper" if names[0].isupper() else "Lower"
+    roman = all(re.fullmatch(r"[ivxlcdm]+", n.lower()) for n in names) and \
+        (names[0].lower() == "i" or any(len(n) > 1 for n in names))
+    return case + ("Roman" if roman else "Alpha")
 
 
 def _gap_after(a, b) -> float:
@@ -722,6 +786,30 @@ def _broken_addresses(words, ws, known, least=12):
     return tails
 
 
+def leader_dots(page, least=5) -> list:
+    """The boxes of leader dots: five or more dots in a row, evenly spaced. They lead the eye from an
+    entry to its page number and are never read."""
+    out, run = [], []
+
+    def close():
+        if len(run) >= least:
+            out.append(Rect(run[0].x0, min(r.y0 for r in run), run[-1].x1, max(r.y1 for r in run)))
+        run.clear()
+    for c in page.chars():
+        if c[0].isspace():
+            continue
+        if c[0] not in ".\u2024\u00b7\u2026":
+            close()
+            continue
+        r = c[1]
+        if run and not (abs(r.y1 - run[-1].y1) < 1 and 0 < r.x0 - run[-1].x0 < 15
+                        and (len(run) < 2 or abs((r.x0 - run[-1].x0) - (run[-1].x0 - run[-2].x0)) < 1)):
+            close()
+        run.append(r)
+    close()
+    return out
+
+
 class Assigner:
     """Maps a point in PDF user space to an element index (or artifact / orphan).
 
@@ -734,6 +822,13 @@ class Assigner:
         import difflib
         self.tm = page.matrix
         self.soft = soft_hyphens(page, els)
+        self.leaders = leader_dots(page)
+        # dots with words close behind them are a blank in a sentence, to be filled in: they are read
+        self.leaders = [r for r in self.leaders if not any(
+            w[1] < (r.y0 + r.y1) / 2 < w[3] and r.x1 - 1 <= w[0] < r.x1 + 12 and re.match(r"[^\W\d_]{2,}", w[4])
+            and not re.fullmatch(r"[ivxlc]+|page|side|seite", w[4], re.I)
+            or w[0] < r.x0 and w[2] > r.x1 and w[1] < (r.y0 + r.y1) / 2 < w[3] and re.search(r"\.{5,}[^\W\d_]{2,}", w[4])
+            for w in page.words())]
         # the model's figure boxes (page space): an image drawn inside one is that Figure's content
         self.figures = [(i, rect_of(e, page)) for i, e in enumerate(els)
                         if str(e.get("role")) == "Figure" and rect_of(e, page) is not None]
@@ -885,6 +980,37 @@ class Assigner:
             if len({owner[j] for j in hits}) == 1:
                 j = hits[0]
                 lab[k], tok[k], used[j] = owner[j], j, True
+        # In a table, where the wrong place is the wrong cell: two cells' words printed so close that they
+        # read as one ("OwnerStatus") are cut where the model's words meet, and a word spelt a little
+        # differently (a slip the model put right) is the unused word it is most like
+        for k in range(len(words)):
+            if lab[k] is not None or len(ws[k]) < 5:
+                continue
+            free = [j for j in range(len(seq)) if not used[j] and owner[j] in self.table_ids
+                    and (owner[j] not in boxes or inside(k, owner[j]))]
+            js = _run_of(ws[k], seq, free)
+            if js and (parts := _cut_word(page, words[k], [seq[j] for j in js])):
+                words[k] = parts[0]
+                words += parts[1:]
+                ws[k:k + 1] = [seq[js[0]]]
+                ws += [seq[j] for j in js[1:]]
+                lab += [owner[j] for j in js[1:]]
+                tok += js[1:]
+            elif free:
+                if any(c.isdigit() for c in ws[k]):
+                    continue
+                m, js, high = difflib.SequenceMatcher(None, "", ws[k]), None, 0.85
+                for t in dict.fromkeys(seq[j] for j in free if abs(len(seq[j]) - len(ws[k])) <= 0.35 * len(ws[k])):
+                    m.set_seq1(t)
+                    if m.quick_ratio() >= high and (q := m.ratio()) >= high and (js is None or q > high):
+                        js, high = [next(j for j in free if seq[j] == t)], q
+                if js is None:
+                    continue
+            else:
+                continue
+            lab[k], tok[k] = owner[js[0]], js[0]
+            for j in js:
+                used[j] = True
         # and words matched to an element whose box they lie outside go to the one they are inside,
         # when they complete it ("What is" of another heading, beside this one's "ICT?")
         for i in boxes:
@@ -943,6 +1069,18 @@ class Assigner:
             elif lab[own] is None:
                 lab[own], tok[own] = lab[j], tok[j] - 0.5
         matched = [k for k in range(len(words)) if lab[k] is not None]
+        # what leader dots lead to (a page number the model left out) goes with what they lead from
+        for r in self.leaders:
+            line = [k for k, w in enumerate(words) if min(w[3], r.y1 + 3) - max(w[1], r.y0 - 3) > 0 and w[1] < (r.y0 + r.y1) / 2 < w[3]]
+            before = [k for k in line if lab[k] is not None and words[k][0] < r.x0]
+            after = [k for k in line if re.fullmatch(r"\W*([A-Za-z]{0,2}[-.]?\d{1,4}([-.–]\d{1,4})*|[ivxlc]{1,7})\W*", words[k][4], re.I) and -2 <= words[k][0] - r.x1 < 25
+                     # and nothing follows it closely: "2." opens "2. Date of birth"
+                     and not any(j != k and -1 <= words[j][0] - words[k][2] < 8 for j in line)]
+            if before and after:
+                i, k = max(before, key=lambda k: words[k][0]), min(after, key=lambda k: words[k][0])
+                if lab[k] != lab[i]:  # (also when it was taken for the "2." that opens the next entry)
+                    lab[k], tok[k] = lab[i], tok[i] + 0.5 if tok[i] is not None else None
+        matched = [k for k in range(len(words)) if lab[k] is not None]
         for k, w in enumerate(words):
             if lab[k] is None and matched:
                 cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
@@ -958,7 +1096,19 @@ class Assigner:
                     tok[k] = tok[i] + 0.5 if tok[i] is not None else None
                 else:
                     tok[k] = tok[j] - 0.5 if tok[j] is not None else None
+        self.markers = list_markers(els, words, lab, tok, page.words())
+        for i, (box, _) in self.markers.items():  # a marker is its own item's, however near the line above
+            for k, w in enumerate(words):
+                if lab[k] != i and w[:4] == (box.x0, box.y0, box.x1, box.y1):
+                    lab[k], tok[k] = i, min((t for j, t in enumerate(tok) if lab[j] == i and t is not None), default=1) - 0.5
         self.words = [(Rect(*w[:4]), l, t) for w, l, t in zip(words, lab, tok)] + marks
+        at = {(b.x0, b.y0, b.x1, b.y1) for b, _ in self.markers.values()}
+        self.marker_words = {k for k, (b, *_) in enumerate(self.words) if (b.x0, b.y0, b.x1, b.y1) in at}
+        for e in els:
+            e.pop("_lbl", None)
+            e.pop("_own", None)
+        for i, (_, t) in self.markers.items():
+            els[i]["_marker"] = t
         self.last_tok = None
         # where a drop cap is read: just before the word it begins (page space)
         self.read_at = {k: (words[j][0] - 1, words[j][1] + 0.75 * (words[j][3] - words[j][1])) for k, j in caps.items()}  # ~baseline
@@ -968,7 +1118,7 @@ class Assigner:
         self.nwords = len(words)
 
     def __call__(self, x, y):
-        p = Point(x, y) * self.tm
+        line = p = Point(x, y) * self.tm
         # probe inside the letters, not on the baseline: loose word boxes of the next line start
         # right at this line's baseline and would tie with it
         size = getattr(self, "size", 0) or 0
@@ -988,6 +1138,11 @@ class Assigner:
             d = dx + 3 * dy + (0.01 * abs(r.height - 1.15 * size) if size else 0.001 * r.height)
             if best is None or d < best[0]:
                 best = (d, l, t, wk, dx)
+        # where a marker's box and a word of the line above or below overlap, the one on this line has it
+        here = [(abs(line.y - r.y0 - 0.8 * r.height), wk) for wk, (r, l, _) in enumerate(self.words)
+                if l is not None and r.x0 - 1 <= p.x <= r.x1 and r.y0 - 1 <= p.y <= r.y1 + 1]
+        if len(here) > 1 and (at := min(here)[1]) in self.marker_words and _stands_in(self.words[at][0], line):
+            best = (0, self.words[at][1], self.words[at][2], at, 0)
         self.last_tok = best[2] if best else None
         self.last_gap = best[4] if best else 0  # over 3 points: beside that word, not on it (a sign)
         self.last_at = self.read_at.get(best[3]) if best else None
@@ -1063,10 +1218,10 @@ def _drawn_at(drawn, g, tol=0.5):
     return False
 
 
-def _cut_at_links(items, kerned, inside, width, wide, fs, tc, tw, th):
+def _cut_at_links(items, kerned, inside, width, wide, fs, tc, tw, th, letters=False):
     """Cut one text operator where it enters or leaves a link, so the link holds its own words only.
     `inside(x)` names the link at a text-space x. Returns [(centre x of its first letter, sub-array)],
-    or [] when nothing needs cutting; drawn one after another the pieces look exactly as before."""
+    or [] when nothing needs cutting; `letters`: cut inside words too; drawn one after another the pieces look exactly as before."""
     # a word goes where its middle is: one whose last letter touches the link's box stays whole
     words, x, new = [], 0.0, True  # [first letter's start, last letter's end]
     for v in items:
@@ -1081,7 +1236,7 @@ def _cut_at_links(items, kerned, inside, width, wide, fs, tc, tw, th):
             adv = (width(code) * fs + tc + (tw if code == 32 and not wide else 0)) * th
             if not wide and code == 32:
                 new = True
-            elif new or wide:
+            elif new or wide or letters:
                 words.append([x, x + adv])
                 new = False
             else:
@@ -1126,13 +1281,61 @@ def _cut_at_links(items, kerned, inside, width, wide, fs, tc, tw, th):
     return [(r[1] or 0.0, r[2]) for r in runs]
 
 
+def _run_of(word, seq, free):
+    """Positions of two or more unused words, one after the other in the model's text, that make up `word`."""
+    left = set(free)
+    for j in free:
+        n, js = 0, []
+        while j in left and seq[j] and word.startswith(seq[j], n):
+            n += len(seq[j])
+            js.append(j)
+            j += 1
+            if n == len(word):
+                return js if len(js) > 1 else None
+    return None
+
+
+def _cut_word(page, w, parts):
+    """The word w (as page.words() gives it) cut into these parts, each with the box of its letters."""
+    r = Rect(*w[:4])
+    marks = [(c, b) for c, b, *_ in page.chars() if not c.isspace() and not b.is_empty
+             and r.contains_point((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2)]
+    out, at = [], 0
+    for n, part in enumerate(parts):
+        got, mine = "", []
+        while at < len(marks) and (len(got) < len(part) or not _norm(marks[at][0]) or n == len(parts) - 1):
+            got += _norm(marks[at][0])
+            mine.append(marks[at])
+            at += 1
+        if got != part:
+            return None
+        out.append((min(b.x0 for _, b in mine), w[1], max(b.x1 for _, b in mine), w[3],
+                    "".join(c for c, _ in mine), *w[5:]))
+    return out
+
+
+def _cut_at_spaces(arr):
+    """The strings of a TJ array cut before words that follow three or more spaces: columns set with the
+    space bar. Drawn one after the other the pieces look the same."""
+    out = []
+    for v in arr:
+        if isinstance(v, pikepdf.String):
+            out += [pikepdf.String(b) for b in re.findall(rb".+?(?: {3,}(?=[^ ])|$)", bytes(v), re.S)] or [v]
+        else:
+            out.append(v)
+    return out
+
+
 def _split_tj(arr, fs, tc, tw, th, width, gap_em=0.6):
     """Split a TJ array at kerning gaps wider than gap_em. Returns [(x offset in text space,
     sub-array)]; each sub-array after the first starts at its own offset, so drawing the pieces
     one after another (each a TJ continuing from the last) renders exactly as the original."""
     parts, cur, x, start = [], [], 0.0, 0.0
-    for v in arr:
+    for v in _cut_at_spaces(arr):
         if isinstance(v, pikepdf.String):
+            if cur and isinstance(cur[-1], pikepdf.String) and bytes(cur[-1]).endswith(b"   "):
+                parts.append((start, cur))
+                cur = []
             if not any(isinstance(u, pikepdf.String) for u in cur):
                 start = x  # past any gap before the first letter
             cur.append(v)
@@ -1225,6 +1428,8 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
     cur_font = ""
     fonts = pg.obj.get("/Resources", {}).get("/Font", {}) if hasattr(pg, "obj") else {}
     path = []
+    own_like = 0
+    whose = None  # the owner of the text that follows, when it is our own
     layers = []  # for each layer the operators stand in: is it hidden
     drawn = {}  # letters already tagged: (font, code, rounded x, rounded y) -> (x, y)
     mcid = 0
@@ -1244,7 +1449,20 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
         elif o == "Q":
             if stack:
                 ctm, tl, fsize, tc, tw, th, fwidths, cwidths, math_font, cur_font = stack.pop()
-        elif o == "BDC":  # only a layer's marks are left here
+        elif o == "BDC" and str(operands[0]) == pdfpage.OWN:  # our own text: it says whose it is
+            x = operands[1]  # (a file can use the same name for something else)
+            whose = x if cur_font == "/FPdfuaTL" and isinstance(x, pikepdf.Dictionary) and isinstance(x.get("/E"), int) \
+                and 0 <= x.E < len(els) else None
+            layers.append(False)
+            if whose is None:
+                own_like += 1
+            continue
+        elif o == "EMC" and (whose is not None or own_like and layers and not layers[-1]):
+            own_like -= whose is None
+            whose = None
+            layers.pop()
+            continue
+        elif o == "BDC":  # apart from that only a layer's marks are left here
             props = (pg.obj.get("/Resources", {}).get("/Properties") or {}).get(str(operands[1])) \
                 if isinstance(operands[1], pikepdf.Name) else None
             layers.append(layer_hidden(pdf, props))
@@ -1312,6 +1530,10 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
             turn = 0 if abs(b.y - a.y) <= 2 * abs(b.x - a.x) else 1 if b.y > a.y else -1  # set down or up the page
             assign.size = abs(fsize * (m[3] if m[3] else m[1]))  # rendered size: picks a drop cap's box
             kind, idx = assign(x, y)
+            if whose is not None:
+                idx = int(whose.E)
+                kind = "art" if str(els[idx].get("role")).lower() == "artifact" else "el"
+                assign.last_at = None
             off = Point(x, y) * assign.tm
             vis = getattr(assign, "visible", None)
             # the same letters drawn again in the same place (a heavier look) are read once
@@ -1331,9 +1553,23 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                 end = Point(*apply(m, gx + (fwidths or cwidths)(c) * fsize * th, 0)) * assign.tm
                 soft = any(abs(end.x - r.x1) <= 0.15 * assign.size and r.y0 <= end.y <= r.y1 for r in assign.soft) \
                     and not (fwidths and chr(c).isalnum())  # it ends where the word ends: the hyphen itself
-            if kind == "el" and len(glyphs) >= 3 and all(_drawn_at(drawn, g) for g in glyphs):
+            marker = getattr(assign, "markers", {}).get(idx) if kind == "el" and whose is None else None
+
+            # leader dots are drawing; a string that holds more than its dots is cut where they start and end
+            dotted = 0
+            if kind != "art" and getattr(assign, "leaders", None) and placed and (fwidths or cwidths):
+                at = [Point(*apply(m, gx + 0.1 * abs(fsize) * th, 0)) * assign.tm for c, gx in placed if not (fwidths and c == 32)]
+                dotted = sum(_in_leader(assign.leaders, p) for p in at)
+                if at and dotted == len(at):
+                    kind, dotted = "orphan_dots", 0
+
+            def is_marker(p):
+                return marker is not None and _stands_in(marker[0], p)
+            # (a bullet drawn twice for a heavier look is one bullet)
+            if kind == "el" and whose is None and glyphs and (len(glyphs) >= 3 or marker and els[idx].get("_lbl")) \
+                    and all(_drawn_at(drawn, g) for g in glyphs):
                 kind, idx = "art", None
-            if any(layers) or vis and (off.y < vis[1] - 1 or off.y - assign.size > vis[3] + 1 or off.x > vis[2] + 1):
+            if any(layers) or whose is None and vis and (off.y < vis[1] - 1 or off.y - assign.size > vis[3] + 1 or off.x > vis[2] + 1):
                 kind, idx = "art", None
             # where the pen stands afterwards: the next piece may follow without being placed anew
             if fwidths or cwidths:
@@ -1348,7 +1584,7 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                     elif o == "TJ":
                         adv -= float(v) / 1000 * fsize * th
                 tm = mul((1, 0, 0, 1, adv, 0), tm)
-            if kind == "el" and (fwidths or cwidths) and o in ("TJ", "Tj"):
+            if kind == "el" and whose is None and (fwidths or cwidths) and o in ("TJ", "Tj"):
                 # The start point can sit in the gap before the first glyph (TeX positions words by
                 # kerning), next to the previous element's last word. Vote along the drawn width.
                 wd = 0.0
@@ -1364,7 +1600,7 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                 if wd > 2 * abs(fsize):
                     votes = {}
                     for f in (0.2, 0.4, 0.6, 0.8):
-                        px, py = apply(mul((1, 0, 0, 1, f * wd, 0), m), 0, 0)
+                        px, py = apply(mul((1, 0, 0, 1, lead + f * (wd - lead), 0), m), 0, 0)
                         k3, i3 = assign(px, py)
                         if k3 == "el":
                             votes.setdefault(i3, []).append((px, py))
@@ -1373,10 +1609,10 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                         if win != idx and len(votes[win]) >= 3:
                             idx = win
                         assign(*(votes[idx][0] if idx in votes else (x, y)))  # leave last_tok/last_at for the winner
-            if o == "TJ" and kind == "el" and idx in getattr(assign, "tables", ()) and fwidths is not None:
+            if o in ("TJ", "Tj") and kind == "el" and idx in getattr(assign, "tables", ()) and fwidths is not None:
                 # one TJ drawing a whole table row ("1957" gap "79,990" gap ...): split it at the
                 # wide gaps so each cell's text is its own piece. Same advances, same rendering.
-                parts = _split_tj(operands[0], fsize, tc, tw, th, fwidths)
+                parts = _split_tj(operands[0] if o == "TJ" else operands, fsize, tc, tw, th, fwidths)
                 if len(parts) > 1:
                     for dx, arr, wd in parts:
                         px, py = apply(mul((1, 0, 0, 1, dx, 0), m), 0, 0)
@@ -1404,20 +1640,32 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                         stats["text_tagged"] += 1
                     continue
             links = getattr(assign, "links", ())
-            if links and kind == "el" and o in ("TJ", "Tj") and (fwidths or cwidths) and idx not in getattr(assign, "tables", ()):
+            if (links or marker or dotted) and kind == "el" and o in ("TJ", "Tj") and (fwidths or cwidths) and idx not in getattr(assign, "tables", ()):
                 def inside(gx):
                     p = Point(*apply(mul((1, 0, 0, 1, gx, 0), m), 0, 0)) * assign.tm
+                    if is_marker(p):
+                        return "marker"
+                    if dotted and _in_leader(assign.leaders, p):
+                        return "dots"
                     return next((n for n, r in enumerate(links) if r.x0 <= p.x <= r.x1 and _on_line(r, p.y)), None)
                 parts = _cut_at_links(operands[0] if o == "TJ" else operands[-1:], o == "TJ", inside,
-                                      fwidths or cwidths, not fwidths, fsize, tc, tw, th)
+                                      fwidths or cwidths, not fwidths, fsize, tc, tw, th, letters=bool(dotted))
                 for mid, arr in parts:
                     fp2 = Point(*apply(mul((1, 0, 0, 1, mid, 0), m), 0, 0)) * assign.tm
+                    if dotted and _in_leader(assign.leaders, fp2):
+                        art([([pikepdf.Array(arr)], Operator("TJ"))])
+                        stats["text_artifact"] += 1
+                        continue
                     out.append(([Name("/Span"), Dictionary(MCID=mcid)], Operator("BDC")))
                     piece = ([pikepdf.Array(arr)], Operator("TJ"))
                     out.extend(_with_soft_hyphen(*piece, not fwidths) if soft and arr is parts[-1][1] else [piece])
                     out.append(([], Operator("EMC")))
                     n_chars = sum(len(bytes(v).strip()) for v in arr if isinstance(v, pikepdf.String))
+                    if is_marker(fp2) and n_chars:
+                        els[idx].setdefault("_lbl", []).append(mcid)
                     mcid_sink.append((idx, mcid, fp2.x, fp2.y, None, None, math_font, n_chars, False, assign.size, turn))
+                    if whose is not None:
+                        els[idx].setdefault("_own", {})[mcid] = None
                     last_el = idx
                     mcid += 1
                     stats["text_tagged"] += 1
@@ -1439,6 +1687,9 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
             if kind == "el":
                 for g in glyphs:
                     drawn[(g[0], g[1], round(g[2]), round(g[3]))] = g[2:]
+                if marker and is_marker(Point(*apply(m, (next((gx for c, gx in placed if c != 32), 0.0) if glyphs else 0.0)
+                                                     + 0.2 * abs(fsize) * th, 0)) * assign.tm):
+                    els[idx].setdefault("_lbl", []).append(mcid)
                 out.append(([Name("/Span"), Dictionary(MCID=mcid)], Operator("BDC")))
                 out.extend(_with_soft_hyphen(operands, op, not fwidths) if soft else [(operands, op)])
                 stats["hyphens_softened"] = stats.get("hyphens_softened", 0) + soft
@@ -1447,6 +1698,11 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                 tk = getattr(assign, "last_tok", None)
                 if tk is not None and idx in getattr(assign, "tables", ()) and getattr(assign, "last_gap", 0) > 3:
                     tk += 0.25
+                if whose is not None:
+                    els[idx].setdefault("_own", {})[mcid] = (int(whose.R), int(whose.C)) if "/R" in whose else None
+                    if whose.get("/L"):
+                        els[idx].setdefault("_lbl", []).append(mcid)
+                        els[idx]["_marker"] = text_of(els[idx]).split()[0]
                 mcid_sink.append((idx, mcid, at[0] if at else fp.x, at[1] if at else fp.y, tk,
                                   assign.cell_of.get(round(tk)) if tk is not None else None,
                                   math_font, len(raw.strip()), numeric, assign.size, turn))
@@ -1598,7 +1854,9 @@ def build_table(e, ms, parent, elem, pg, pmap, into=None):
     place = _cell_by_place(ms, hdr, nc, short) if model_cells else None
     for it in ms:
         _, m, x, y = it[:4]
-        if model_cells and len(it) > 5 and it[5] is not None:
+        if e.get("_own", {}).get(m):
+            r, c = e["_own"][m]
+        elif model_cells and len(it) > 5 and it[5] is not None:
             r, c = place(it)
         else:
             r = sum(y > c for c in ycuts)
@@ -1843,6 +2101,11 @@ def name_fields(pdf, labels) -> int:
         if len(choices) > 1 and (not tu or len(tu) > 60 or EDITOR_NAME.fullmatch(tu)):
             f.TU = String("Choose one: " + "; ".join(c if len(c) <= 80 else c[:77] + "..." for c in choices))
     return n
+
+
+def _in_leader(leaders, p) -> bool:
+    # p is on the line the letters stand on, which is in the lower part of the dots' own box: the line above ends higher
+    return any(r.x0 - 1 <= p.x <= r.x1 + 0.5 and r.y0 + 0.5 * (r.y1 - r.y0) <= p.y <= r.y1 + 1 for r in leaders)
 
 
 def _on_line(r, y) -> bool:
@@ -2308,6 +2571,31 @@ def _scripts(items):
     return {t[0]: (t, body) for t in sized if t[8] < 0.85 * body and t[6] <= 12}
 
 
+def _side_label(items, gap=25.0):
+    """A label that stands beside several lines, level with their middle ("Choose one:" left of its
+    options), is read before them when the model read it so: (label, the rest), or None."""
+    if len(items) < 3 or any(len(t) < 4 for t in items):
+        return None
+    xs = sorted(items, key=lambda t: t[1])
+    for k in range(1, len(xs)):
+        label, rest = xs[:k], xs[k:]
+        if max(t[2] for t in label) - min(t[2] for t in label) > 3:
+            return None  # more than one line
+        toks = [[t[3] for t in g if t[3] is not None] for g in (label, rest)]
+        starts = {}  # the options all start at one left edge
+        for t in rest:
+            y = next((y for y in starts if abs(y - t[2]) <= 4), t[2])
+            starts[y] = min(t[1], starts.get(y, t[1]))
+        # (in a full item, place 5 says that it is mathematics, place 6 how many letters it has)
+        if len(starts) < 2 or max(starts.values()) - min(starts.values()) > 20 or any(len(t) > 6 and t[5] for t in items) \
+                or len(label[0]) > 6 and sum(t[6] for t in label) < 3:
+            continue
+        if rest[0][1] - label[-1][1] > gap and min(t[2] for t in rest) < label[0][2] - 3 < max(t[2] for t in rest) \
+                and all(toks) and max(toks[0]) < min(toks[1]):
+            return label, rest
+    return None
+
+
 def reading_order(items, tol=3.0):
     """MCIDs of one element in reading order: lines top to bottom, left to right in a line.
     items: (mcid, x, y) with y down. Content-stream order is kept when positions are missing."""
@@ -2320,6 +2608,8 @@ def reading_order(items, tol=3.0):
     cols = _columns(items)
     if cols:
         return [m for c in cols for m in reading_order([(*it[:3], None, *it[4:]) for it in c], tol)]
+    if side := _side_label(items):
+        return [m for part in side for m in reading_order([(*it[:3], None, *it[4:]) for it in part], tol)]
     rows, out = [], []
     small = _scripts(items)
     for it in sorted((t for t in items if t[0] not in small), key=lambda t: t[2]):
@@ -2337,6 +2627,32 @@ def reading_order(items, tol=3.0):
 
     for r in rows:
         out += [t[0] for t in sorted(r, key=lambda t: t[1])]
+    return out
+
+
+def words_not_heard(path, pages, least=5) -> list:
+    """[(page, words)] the model read as content that the finished file does not give to a listener:
+    five or more words in a row, whatever the reason. Mathematics and tables are written in another way
+    than they are read, so they are left out."""
+    from . import readback
+
+    def words(t):
+        return re.findall(r"[^\W_]+", t.lower())
+    said = "".join("".join(words(i["text"] or "")) for i in readback.walk(path))
+    out = []
+    for p, els in enumerate(pages):
+        for e in els:
+            if str(e.get("role")).lower() in ("artifact", "figure", "formula", "table"):
+                continue
+            w, run = words(text_of(e)), []
+            for k in range(len(w) + 1):
+                # a word is heard when it is in some run of three words that is
+                if k < len(w) and not any("".join(w[max(0, j):j + 3]) in said for j in (k - 2, k - 1, k)):
+                    run.append(w[k])
+                    continue
+                if len(run) >= least and sum(len(x) > 2 for x in run) >= 0.6 * len(run):
+                    out.append((p + 1, " ".join(run)))
+                run = []
     return out
 
 
@@ -2409,11 +2725,12 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
         return d
 
     page_targets = {}
+    list_labels = {}  # list element -> (it, the labels of its items)
     list_stack = []  # [(level, L elem, last LI)]
     page_math = {pno: {m: (r[4], r[5], r[6] if len(r) >= 7 else False) for _, m, *r in mc if len(r) >= 6}
                  for pno, mc in enumerate(per_page_mcids)}
-    stats_formulas = build_tree.formulas = [0]
-    stats_tables_merged = build_tree.tables_merged = [0]
+    stats_formulas = _told.formulas = [0]
+    stats_tables_merged = _told.tables_merged = [0]
     open_table = None  # [page, Table element, columns] of a table that ended its page
     page_headings, recent_headings = set(), []
     last_table = {}  # page -> (page, Table element, columns, its header row text) of its last table
@@ -2430,7 +2747,9 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
         by_el = {}
         for idx, m, *xy in mcids:
             by_el.setdefault(idx, []).append((m, *xy))
-        by_el = {i: reading_order(v) for i, v in by_el.items()}
+        # (our own text was written in the order it is read)
+        by_el = {i: [t[0] for t in v] if all(t[0] in els[i].get("_own", ()) for t in v) else reading_order(v)
+                 for i, v in by_el.items()}
         pmap = {}
         page_targets[pno] = []
         order = [i for i, e in enumerate(els) if str(e.get("role")) != "Note"] + \
@@ -2535,6 +2854,17 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
                     open_table = None  # body text after a table: it does not run on to the next page
                 last_p = (pno, target, text_of(e) or "") if role == "P" else None
             page_targets[pno].append((target, re.sub(r"\s+", " ", text_of(e)).lower()))
+            mark = [m for m in ms if m in e.get("_lbl", ())] if role == "LI" else []
+            if mark and len(mark) < len(ms):  # the item's bullet or number is its label
+                li = target.P
+                lbl = elem("Lbl", li)
+                lbl.Pg = pg.obj
+                li.K = Array([lbl, target])
+                for m in mark:
+                    lbl.K.append(m)
+                    pmap[m] = lbl
+                ms = [m for m in ms if m not in mark]
+                list_labels.setdefault(li.P.objgen, (li.P, []))[1].append(e["_marker"])
             info = page_math.get(pno, {})
             if str(target.get("/S")) in ("/P", "/LBody") and any(info.get(m, (False, 0, False))[0] for m in ms):
                 # maths inside a sentence: each run of pieces set in a math font becomes a Formula
@@ -2573,6 +2903,9 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
         pg.obj.StructParents = pno
         pg.obj.Tabs = Name.S
 
+    for L, said in list_labels.values():
+        L.A = Dictionary(O=Name.List, ListNumbering=Name("/" + list_numbering(said)))
+
     # drop structure elements that ended up with no content (cells stay: tables must be regular)
     def prune(el):
         kids = el.get("/K")
@@ -2601,7 +2934,7 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
             if at and fpages:  # from the page as displayed to the PDF's own coordinates, a little above the line
                 top = round((Point(at[1], max(0, at[0] - 24)) * fpages[page].matrix.inverse()).y, 1)
             marks.append((lv, text, page, top))
-    build_tree.bookmarks = add_bookmarks(pdf, marks)
+    _told.bookmarks = add_bookmarks(pdf, marks)
 
     nums = Array()
     ptree = []
@@ -3279,7 +3612,7 @@ def _run_open(a, opened):
     rdoc = pdfpage.open_pdf(rep)
     opened.append(rdoc)
     pages = load_pages(src, Path(a.runs), len(rdoc))
-    headings_changed = load_pages.headings_changed
+    headings_changed, proofed = _told.headings_changed, _told.proofread
     definition_lists(pages, rdoc)
     replaced = []
     tmp = Path(a.out).with_suffix(".~stage1.pdf")
@@ -3287,6 +3620,7 @@ def _run_open(a, opened):
         overlaid = set()
         partial = {}
         added = add_text_layers(wdoc, rdoc, pages, replaced, overlaid, partial)
+        unwritten = _told.unwritten
         wdoc.save(tmp, compress_streams=True)
     rdoc.close()
     # PDF/UA 7.21.4.1: embed substitutes for unembedded fonts (old pipeline's fonts.py)
@@ -3331,6 +3665,7 @@ def _run_open(a, opened):
                     or not els and fp.ink(Rect(0, 0, fp.rect.width, fp.rect.height)) > 0.005):
                 pages_empty.append(pno + 1)
     stats["pages_empty"] = pages_empty
+    stats["letters_not_written"] = unwritten
     stats["pages_turned"] = turned
     hidden, stats["hidden_short_text"] = hidden_body_text(pages, fdoc_pages_rects)
     stats["pages_hidden_text"] = [p for p in hidden if p not in pages_empty]
@@ -3342,12 +3677,13 @@ def _run_open(a, opened):
         lang = own or detect_lang(" ".join(text_of(e) for els in pages for e in els))
     stats["lang"] = lang
     stats["headings_changed"] = headings_changed
+    stats["proofread"] = proofed
     labels = annot_labels(pdf, fdoc_pages_rects)
     better_labels(pdf, fdoc_pages_rects, labels)
     name_fields(pdf, labels)
     mark_passages(pages, text_of, lang)
     build_tree(pdf, pages, per_page, title, lang, labels, fdoc_pages_rects)
-    stats["bookmarks_added"] = build_tree.bookmarks
+    stats["bookmarks_added"] = _told.bookmarks
     stats["checkmarks_redrawn"] = redraw_dingbat_checks(pdf)
     stats["missing_glyph_boxes_named"] = name_missing_glyph_boxes(pdf)
     hints = infer_codes(fdoc_pages_rects, pages, unresolved_codes(pdf))
@@ -3359,11 +3695,12 @@ def _run_open(a, opened):
     # PDF/UA-1 (6.1) wants a PDF 1.x header: a PDF 2.0 input is written as 1.7
     pdf.save(a.out, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate,
              force_version="1.7" if str(pdf.pdf_version) >= "2" else None)
-    stats["tables_merged"] = getattr(build_tree, "tables_merged", [0])[0]
-    if getattr(build_tree, "formulas", [0])[0]:
+    stats["tables_merged"] = getattr(_told, "tables_merged", [0])[0]
+    if getattr(_told, "formulas", [0])[0]:
         _formula_alts(a.out)
-        stats["inline_formulas"] = build_tree.formulas[0]
+        stats["inline_formulas"] = _told.formulas[0]
     stats["empty_headings_dropped"] = drop_empty_headings(a.out)
+    stats["words_not_heard"] = words_not_heard(a.out, pages)
     return {"out": a.out, "scan_pages_given_text": added, "ocr_layers_replaced": replaced, "pages_overlaid": sorted(overlaid), "pixel_text_given": partial, "fonts": {k: v for k, v in fstats.items() if isinstance(v, (int, bool))}, **stats}
 
 

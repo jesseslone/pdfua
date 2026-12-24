@@ -30,8 +30,12 @@ not proof that a document is accessible or meets the ADA rule. Before you publis
 - **Scanned pages:** their text is the model's transcription. Proofread names, numbers and dates
   against the page.
 
-A few minutes with NVDA or VoiceOver will catch most of it. pdfua itself warns when it
-seems to have hidden body text as a header or footer, when the model's reply was cut off, or when
+`pdfua listen` writes out what a screen reader says, in order: heading levels, how long each list is
+and how its items are marked, table cells with their headers, links, pictures and fields. It lists
+what would sound wrong, such as a skipped number or a cell without a header. A few minutes with NVDA
+or VoiceOver is still the real test: readers word things differently. pdfua itself warns when it
+seems to have hidden body text as a header or footer, when words the model read do not
+reach a screen reader, when the model's reply was cut off, or when
 less than 90% of the text could be matched. It
 also lists shorter pieces it left out as decoration. It will not catch every mistake. If a page cannot be read at all, the document fails and no file is written.
 
@@ -44,15 +48,20 @@ one rotation setting for screen and paper, so check how it prints if that matter
 
 ## How it works
 
-One model call per page: the page image, plus the previous page for context, returns the page's
+The model reads each page: the page image, plus the previous page for context, returns the page's
 elements in reading order (headings, paragraphs, list items, tables with their rows, figures with
-alt text, artifacts). Everything after that is deterministic code: the model's text is aligned
+alt text, artifacts). Plain code does the rest of the tagging: the model's text is aligned
 word by word with the text already in the PDF, each piece of page content is marked and attached
 to its element, and the structure tree is written. Scanned pages get an invisible text layer from
 the model's reading; a scan's existing OCR layer is replaced when it disagrees with what the page
 shows. In documents of five or more pages, one more call, text only, looks at all the headings
 together and makes their levels consistent. The headings then become bookmarks, unless the file
 already has its own.
+
+Before tagging, the model takes a second look at each page: the picture beside the list of what will
+be read aloud and what stays silent. It can only point at items: read this one, move that one, keep
+this one silent. Plain code refuses what the document disproves, such as a "missing title" that is a
+running header. This is one more short call per page; `PDFUA_SECOND_LOOK=0` turns it off.
 
 The model's readings are saved per page as they arrive, so an interrupted run resumes where it
 stopped, and re-tagging after a code change costs no model calls.
@@ -153,6 +162,8 @@ owner-password restrictions, and pdfua says so when the original had them.
 ### Reviewing the result
 
 ```bash
+pdfua listen tagged/report.pdf > checked.txt      # what a screen reader says, to read through once
+pdfua listen tagged/report.pdf --against checked.txt  # later: what is said differently now
 pdfua review tagged/report.pdf                    # writes tagged/report-review.md and .json
 ```
 
@@ -242,10 +253,12 @@ other fonts you are licensed to use in `fonts/`. The image itself has only the o
   tree, the invisible text layer for scans, font and metadata fixes.
 - `pdfpage.py`: reads pages (words, positions, rendering) with PDFium.
 - `fonts.py`: font embedding.
+- `proofread.py`: the second look at reading order and silent text before tagging.
 - `review.py`: the second reading: small questions, checks in code, and a second look at each flag.
 - `outdated.py`: which finished files a newer version improves, and redoing them.
 - `repair.py`: fixes an already-tagged file in place of re-tagging it.
 - `scan.py`: folder scan with backups, resume and restore; `serve.py` and `web/` the page.
+- `listen.py`: writes out what a screen reader says and finds what would sound wrong.
 - `readback.py`: prints the tagged structure tree in reading order.
 - `tiebreak.py` (optional): re-asks the model on uncertain pages and takes a vote.
 - `structure.py`, `struct_extract.py` (optional): structured extraction (document parts,

@@ -210,6 +210,15 @@ class Page:
         return sum(v < 160 for v in px) / len(px) if px else 0.0
 
     @_locked
+    def drawn(self, r: "Rect", dpi=72) -> float:
+        """Share of pixels inside r that stand out from its ground: small grey print too."""
+        sc = dpi / 72
+        img = self._page.render(scale=sc, rotation=self.turn).to_pil().convert("L")
+        px = img.crop((int(r.x0 * sc), int(r.y0 * sc), int(r.x1 * sc) + 1, int(r.y1 * sc) + 1)).histogram()
+        ground = max(range(256), key=px.__getitem__)
+        return sum(n for v, n in enumerate(px) if abs(v - ground) > 32) / max(1, sum(px))
+
+    @_locked
     def print_size(self, r: "Rect", long=False) -> float | None:
         """Print size of the line of text in r (page space), measured on the page's picture: a scan has no
         fonts to ask. From the top of the capitals to the line the letters stand on, as points of type."""
@@ -416,6 +425,9 @@ def open_pdf(path) -> Document:
 
 
 # ------------------------------------------------------------------ writing invisible text
+OWN = "/PdfuaOwn"  # marks a line of our own invisible text with the element it belongs to; gone when tagged
+
+
 class InvisibleText:
     """Writes text invisibly (render mode 3) into page-space boxes, in an embedded TrueType
     font as a Type0/Identity-H font with a ToUnicode map, so any Unicode text extracts exactly."""
@@ -430,6 +442,7 @@ class InvisibleText:
         self.hmtx = self.tt["hmtx"]
         self.order = self.tt.getGlyphOrder()
         self.used = {}  # gid -> unicode text
+        self.unwritten = 0  # letters the font does not have
         self.font = None
 
     def _gid(self, ch):
@@ -467,7 +480,9 @@ class InvisibleText:
         return self.font
 
     def write(self, pg, page, boxes):
-        """pg: pikepdf page; page: pdfpage.Page; boxes: [(Rect in page space, text)].
+        """pg: pikepdf page; page: pdfpage.Page; boxes: [(Rect in page space, text)], or with a third
+        value (element, row, column, words of its label) that says whose text it is: the lines then
+        carry it in OWN marks, so nobody has to work it out from where they stand.
         Returns how many boxes were written."""
         import pikepdf
         from pikepdf import Name
@@ -476,19 +491,38 @@ class InvisibleText:
         m = page.matrix.inverse()  # page space -> PDF user space
         ops = [f"q {m.a:.6f} {m.b:.6f} {m.c:.6f} {m.d:.6f} {m.e:.4f} {m.f:.4f} cm BT 3 Tr".encode()]
         n = 0
-        for r, text in boxes:
+        for r, text, *own in boxes:
+            self.unwritten += sum(c.isalpha() and not self.cmap.get(ord(c)) for c in text)
             text = "".join(c if (c.isspace() or self.cmap.get(ord(c))) else " " for c in text)  # never .notdef
             lines = self._fit(r, text)
+            if not lines and own and text.strip():
+                # no room for it in its box (a box drawn too small): in small print over what is there, but
+                # on the page, for a reader can leave out what is not
+                x0 = min(max(r.x0, 1), page.rect.width * 0.6)
+                r = Rect(x0, min(max(r.y0, 1), page.rect.height - 40), page.rect.width - 1, page.rect.height)
+                lines = self._fit(r, text) or (2, [text.strip()])
             if not lines:
                 continue
             size, lines = lines
+            low = r.y0 + size * 1.15 * len(lines) - page.rect.height
+            if low > 0:  # placed below the page's edge: some readers leave out what is not on the page
+                r = Rect(r.x0, max(0, r.y0 - low - 1), r.x1, r.y1)
             for i, ln in enumerate(lines):
                 y = r.y0 + size * (i + 0.85) * 1.15
-                hexs = "".join(f"{self._gid(ch):04X}" for ch in ln)
                 for ch in ln:
                     self.used.setdefault(self._gid(ch), ch)
                 # text matrix flips y back so glyphs stand upright in page space
-                ops.append(f"/FPdfuaTL {size:.2f} Tf 1 0 0 -1 {r.x0:.3f} {y:.3f} Tm <{hexs}> Tj".encode())
+                ops.append(f"/FPdfuaTL {size:.2f} Tf 1 0 0 -1 {r.x0:.3f} {y:.3f} Tm".encode())
+                e, row, col, label = own[0] if own else (None, None, None, 0)
+                cut = len(" ".join(ln.split(" ")[:label])) + 1 if label and i == 0 else 0
+                for part, is_label in ((ln[:cut], True), (ln[cut:], False)):
+                    if not part:
+                        continue
+                    show = "<" + "".join(f"{self._gid(ch):04X}" for ch in part) + "> Tj"
+                    if own:
+                        cell = f"/R {row} /C {col} " if row is not None else ""
+                        show = f"{OWN} <</E {e} {cell}/L {str(is_label).lower()}>> BDC {show} EMC"
+                    ops.append(show.encode())
             n += 1
         ops.append(b"ET Q")
         pg.contents_add(pikepdf.Stream(self.pdf, b"\n".join(ops)), prepend=False)
@@ -496,7 +530,7 @@ class InvisibleText:
 
     def _fit(self, r, text):
         words = text.split()
-        for size in (11, 10, 9, 8, 7, 6, 5, 4, 3, 2):
+        for size in (11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1):
             lines, cur = [], ""
             for w in words:
                 t = (cur + " " + w) if cur else w

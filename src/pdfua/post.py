@@ -395,7 +395,7 @@ def same_kind_levels(pages):
         levels = [int(e["role"][1]) for e in es]
         if len(es) < 2 or len(set(levels)) == 1:
             continue
-        best = max(set(levels), key=lambda lv: (levels.count(lv), -lv))
+        best = max(dict.fromkeys(levels), key=lambda lv: (levels.count(lv), -lv))
         for e in es:
             e["role"] = f"H{best}"
     return pages

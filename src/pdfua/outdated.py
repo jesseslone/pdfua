@@ -32,6 +32,8 @@ IMPROVED = [
     ("0.3.0", "passages in another language are marked with it; heading levels follow the print more closely, on scans too", lambda r: True),
     ("0.3.1", "pages that lie sideways or upside down are read, and open, the right way up", lambda r: True),
     ("0.3.1", "form fields stand next to their own label; a link over two lines is one link; column heads below a table's title row are heads", lambda r: True),
+    ("0.3.2", "lines on scanned pages that earlier versions could leave out or mix up are read", lambda r: True),
+    ("0.3.2", "contents lists read each page number with its entry; list markers are labels; table words stand in their own cell", lambda r: True),
 ]
 
 

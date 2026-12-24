@@ -2,6 +2,7 @@
 
     pdfua tag IN.pdf [IN2.pdf ...] --out DIR     read each page with the model, then tag
     pdfua readback TAGGED.pdf                     print the structure a screen reader gets
+    pdfua listen TAGGED.pdf                       what a screen reader says, and what would sound wrong
     pdfua repair IN.pdf OUT.pdf                   fix a tagged PDF, keeping its tags
     pdfua review TAGGED.pdf [...]                 list possible problems a validator can't see, for a person
     pdfua outdated [--redo]                       files an older version made that this one would do better
@@ -33,7 +34,7 @@ class Progress:
     """Live per-document progress. On a terminal it redraws one line per document in place;
     piped to a file or CI log it prints one plain line per change of stage."""
 
-    ICON = {"queued": "·", "reading": "◐", "tagging": "◓", "validating": "◑", "repairing": "◒", "done": "✓", "failed": "✗"}
+    ICON = {"queued": "·", "reading": "◐", "checking": "◐", "tagging": "◓", "validating": "◑", "repairing": "◒", "done": "✓", "failed": "✗"}
 
     def __init__(self, names, stream=sys.stderr):
         import threading
@@ -67,12 +68,12 @@ class Progress:
             return f"{self._c('31', icon)} {name:<34} {self._c('31', (st.get('error') or 'failed')[:60])}"
         bar_w = 20
         frac = (k / n) if n else 0.0
-        if stage in ("tagging", "validating", "repairing"):
+        if stage in ("checking", "tagging", "validating", "repairing"):
             frac = 1.0
         fill = int(round(frac * bar_w))
         bar = self._c("36", "█" * fill) + self._c("2", "░" * (bar_w - fill))
         what = {"queued": "waiting", "reading": f"page {min(k + 1, n) if n else '-'}/{n or '?'}",
-                "tagging": "tagging", "validating": "checking PDF/UA",
+                "checking": "second look", "tagging": "tagging", "validating": "checking PDF/UA",
                 "repairing": "repairing tags"}.get(stage, stage)
         eta = ""
         ps = st.get("page_secs") or []
@@ -288,6 +289,23 @@ def cmd_serve(a):
     serve(a.host, a.port, Path(a.out), a.lang, a.jobs or int(os.environ.get("PDFUA_VLM_CONCURRENCY") or 2), not a.no_browser)
 
 
+def cmd_listen(a):
+    from .listen import changes, listen
+
+    got = listen(a.pdf)
+    if a.json:
+        print(json.dumps(got, indent=1, ensure_ascii=False))
+    elif a.against:
+        diff = changes(Path(a.against).read_text(encoding="utf-8"), got["lines"])
+        print("\n".join(diff) or "said just as in the checked reading")
+        sys.exit(1 if diff else 0)
+    else:
+        if not a.points:
+            print("\n".join(got["lines"]))
+        for page, what in got["points"]:
+            print(f"* {f'page {page}: ' if page else ''}{what}", file=sys.stdout if a.points else sys.stderr)
+
+
 def cmd_readback(a):
     from . import readback
 
@@ -365,6 +383,12 @@ def main(argv=None):
     r.add_argument("pdf")
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_readback)
+    h = sub.add_parser("listen", help="write out what a screen reader says for a tagged PDF, and list what would sound wrong")
+    h.add_argument("pdf")
+    h.add_argument("--points", action="store_true", help="only what would sound wrong")
+    h.add_argument("--against", metavar="FILE", help="a saved reading that a person has checked: show what has changed")
+    h.add_argument("--json", action="store_true")
+    h.set_defaults(func=cmd_listen)
     a = ap.parse_args(argv)
     a.func(a)
 

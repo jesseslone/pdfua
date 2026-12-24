@@ -164,7 +164,7 @@ def review(pdf: Path, runs: Path, pages, doc) -> bool:
             if new and lv:
                 st = _style(doc[p], e, spans[p])
                 like = [v or int(h["role"][1]) for v, (q, _, h) in zip(levels, heads) if _style(doc[q], h, spans[q]) == st]
-                added.append([p, i, _text(e), max(set(like), key=lambda v: (like.count(v), v))])
+                added.append([p, i, _text(e), max(dict.fromkeys(like), key=lambda v: (like.count(v), v))])
     tmp = out.with_suffix(".tmp")
     seen = [_style(doc[p], e, spans[p])[0] or _measured(doc[p], e, spans[p]) for p, _, e in heads]
     tmp.write_text(json.dumps({"source": src, "sizes": seen, "secs": round(time.time() - t0, 1), "usage": usage,
@@ -276,8 +276,10 @@ def apply(pdf: Path, runs: Path, pages) -> int:
             changed += old != lv
             e["role"] = f"H{lv}"
     for p, i, text, lv in r.get("added") or []:
-        e = pages[p][i] if p < len(pages) and i < len(pages[p]) else {}
-        if e.get("role") == "P" and _text(e) == text:
+        # by its words: the second look may have moved it, or put something before it
+        els = pages[p] if p < len(pages) else []
+        e = min((x for x in enumerate(els) if x[1].get("role") == "P" and _text(x[1]) == text), key=lambda x: abs(x[0] - i), default=(0, None))[1]
+        if e:
             e["role"] = f"H{lv}"
             changed += 1
     return changed
@@ -316,7 +318,7 @@ def _print_of(e, page, words):
         return None
     k = min(at, key=lambda k: abs(words[k][4] - y) + abs(words[k][3] - x))
     got = [words[k + j][1:3] for j in range(len(want))]
-    return max(set(got), key=got.count)
+    return max(dict.fromkeys(got), key=got.count)
 
 
 def by_print(pages, pdf, down=False) -> int:
@@ -346,7 +348,7 @@ def by_print(pages, pdf, down=False) -> int:
     before, most = list(level), {}
     for st, ks in groups.items():
         ls = [level[k] for k in ks]
-        top = max(set(ls), key=lambda v: (ls.count(v), -v))
+        top = max(dict.fromkeys(ls), key=lambda v: (ls.count(v), -v))
         if len(ks) >= (2 if down else 4) and ls.count(top) >= (.51 if down else .75) * len(ks):
             most[st] = top
     for st in sorted(most, key=lambda s: -s[1]):
