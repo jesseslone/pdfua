@@ -35,6 +35,11 @@ seems to have hidden body text as a header or footer, when the model's reply was
 less than 90% of the text could be matched. It
 also lists shorter pieces it left out as decoration. It will not catch every mistake. If a page cannot be read at all, the document fails and no file is written.
 
+Known weak spots, worth a look when your documents have them: fillable forms with several fields to a
+line (a field can be read under its neighbour's label), checkboxes whose own names don't say what they
+stand for, tables with a title row or several header rows, mathematics inside sentences, and text
+printed sideways.
+
 ## How it works
 
 One model call per page: the page image, plus the previous page for context, returns the page's
@@ -132,10 +137,30 @@ pdfua tag inbox/ --out tagged/                    # every PDF in a folder
 pdfua readback tagged/report.pdf                  # the structure and text a screen reader gets
 ```
 
+| Your file | Use |
+|---|---|
+| has no tags, or is a scan | `pdfua tag` |
+| has tags someone made with care | `pdfua repair` |
+| has tags, and you don't know how good they are | `pdfua repair`; if it prints a note about the tags, `pdfua tag` |
+
 `--lang` sets the document language; without it pdfua uses the file's own language entry, or
 detects it from the text (nine western European languages). Model readings are kept in
 `tagged/pages/`. The original file is never changed. A copy does not keep a digital signature or
 owner-password restrictions, and pdfua says so when the original had them.
+
+### Reviewing the result
+
+```bash
+pdfua review tagged/report.pdf                    # writes tagged/report-review.md and .json
+```
+
+veraPDF cannot tell whether a heading is really a heading, or a picture's description fits. `review`
+compares each page's picture with what a screen reader reads there and lists possible problems, page
+by page, for a person to check: titles not tagged as headings and the reverse, text read in the wrong
+place or not at all, wrong tables, and descriptions that don't fit. It changes nothing in the PDF.
+It takes several model calls a page. Every item is **checked by a model, not confirmed by a person**:
+some are false alarms, and it misses some real problems, most often in tables and reading order, so a
+short list is not proof that a file is right.
 
 ### Already-tagged files
 
@@ -144,13 +169,14 @@ pdfua repair brochure.pdf brochure-fixed.pdf
 ```
 
 keeps a file's own tags (its reading order, headings and tables, often someone's careful work)
-and fixes only what PDF/UA fails on: language, title, fonts, page decoration left outside the
-tags, table header scope, link and formula text, and image descriptions (one model call per
-undescribed image; `--no-vlm` skips them). If most of the text sits outside the tags, there is
-too little to keep, and it says so; `pdfua tag` then tags the file afresh. Some
-faults in the tags themselves are not fixed yet, such as links outside a Link tag, stray elements in
-table rows and skipped heading levels, so not every file passes afterwards. It names the rules that still fail, and `pdfua tag` is the
-alternative.
+and fixes what PDF/UA fails on: language, title, fonts, page decoration left outside the tags,
+table header scope, links that are not in a Link tag, form fields outside the tags or without a
+useful name, text no tag refers to, and descriptions of links, formulas and images. The model
+describes images and names form fields (`--no-vlm` skips both). It names any rule that still fails.
+
+If most of the text sits outside the tags, there is too little to keep, and it says so. It also says
+when the tags have no headings, or have whole paragraphs tagged as headings: such a file can pass
+PDF/UA and still be hard to get around in. In each case `pdfua tag` makes new tags.
 
 ### A whole folder, in place
 
@@ -183,6 +209,14 @@ later version does something better, the log tells you which files were made wit
 it anywhere. It names your files and their open problems, so keep it private. The PDFs themselves
 carry the standard PDF/UA label but not pdfua's name or version.
 
+```bash
+pdfua outdated                                    # finished files this version would do better, and why
+pdfua outdated --redo                             # do them again from their originals
+```
+
+`--redo` starts from the original (for `scan`, the backup) and replaces a file only if the new one
+passes veraPDF. A file someone has changed since is left alone.
+
 ## Fonts
 
 PDF/UA requires every font to be embedded. pdfua never swaps fonts by default: it embeds the
@@ -206,6 +240,8 @@ other fonts you are licensed to use in `fonts/`. The image itself has only the o
   tree, the invisible text layer for scans, font and metadata fixes.
 - `pdfpage.py`: reads pages (words, positions, rendering) with PDFium.
 - `fonts.py`: font embedding.
+- `review.py`: the second reading: small questions, checks in code, and a second look at each flag.
+- `outdated.py`: which finished files a newer version improves, and redoing them.
 - `repair.py`: fixes an already-tagged file in place of re-tagging it.
 - `scan.py`: folder scan with backups, resume and restore; `serve.py` and `web/` the page.
 - `readback.py`: prints the tagged structure tree in reading order.

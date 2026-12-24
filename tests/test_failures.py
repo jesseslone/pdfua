@@ -273,3 +273,87 @@ def test_the_authors_bookmarks_are_kept(tmp_path, model):
         p.save(src)
     st = jobs.process(src, tmp_path / "out")
     assert _marks(st["dest"]) == [("Mine", [])] and st["stats"]["bookmarks_added"] == 0
+
+
+def test_a_bare_list_of_elements_is_a_reading():
+    from pdfua import post
+    one = '[{"role": "P", "text": "Only one."}]'
+    assert post.load(one) == (None, [{"role": "P", "text": "Only one."}])
+    assert len(post.load('```json\n[{"role": "H1", "text": "A"}, {"role": "P", "text": "[b]"}]\n```')[1]) == 2
+    assert post.load('{"doc_title": "T", "elements": []}') == ("T", [])
+
+
+class _Page:
+    def __init__(self, text):
+        self._t = text
+
+    def text(self):
+        return self._t
+
+    def png(self, dpi=150):
+        return b"png"
+
+
+def test_a_reading_of_the_previous_page_is_noticed():
+    from pdfua.run_vlm import of_previous_page
+    a = "alpha bravo charlie delta echoes foxtrot golfing hotel india juliet kilogram limas mikes november oscar papas"
+    b = "quebec romeo sierra tango uniform victor whiskey xrays yankee zulus amber beige coral denim ebony fuchsia"
+    els = [{"role": "P", "text": a}]
+    assert of_previous_page(els, _Page(b), _Page(a))
+    assert not of_previous_page(els, _Page(a), _Page(b))
+    assert not of_previous_page(els, _Page(a), _Page(a))  # a page that repeats the one before
+    assert of_previous_page(els, _Page(""), _Page(""), els)  # scans: the same reading twice
+    assert not of_previous_page([{"role": "P", "text": b}], _Page(""), _Page(""), els)
+
+
+def test_a_reply_cut_off_on_the_way_is_asked_again(monkeypatch):
+    import http.client
+    from pdfua import run_vlm
+    tries = []
+
+    def post(body):
+        tries.append(1)
+        if len(tries) == 1:
+            raise http.client.IncompleteRead(b"half", 100)
+        return {"choices": [{"message": {"content": "whole"}}]}
+    monkeypatch.setattr(run_vlm, "_BASE", "http://x/v1")
+    monkeypatch.setattr(run_vlm, "MODEL", "m")
+    monkeypatch.setattr(run_vlm, "_post", post)
+    monkeypatch.setattr(run_vlm.time, "sleep", lambda s: None)
+    assert run_vlm._call("hi")[0] == "whole" and len(tries) == 2
+
+
+def test_a_reading_that_skipped_a_column_is_asked_again(monkeypatch, tmp_path):
+    from pdfua import run_vlm
+    left = [f"The left column says something about subject number {w} today" for w in ("one", "two", "three", "four", "five")]
+    right = [f"Another passage explains details concerning topic {w} instead" for w in ("red", "blue", "green", "white", "black")]
+
+    class Page:
+        class rect:
+            width, height = 600, 800
+
+        def words(self):
+            return [(50 + 10 * k, 50 * n, 58 + 10 * k, 50 * n + 9, w, 0, n, k)
+                    for n, t in enumerate(left + right, 1) for k, w in enumerate(t.split())]
+    whole = [{"role": "P", "text": t} for t in left + right]
+    assert run_vlm.left_out(whole, Page()) == []
+    assert run_vlm.left_out(whole[5:], Page()) == left
+
+    pdf = make_pdf(tmp_path / "a.pdf", pages=1)
+    replies = [json.dumps({"doc_title": "T", "elements": [{"role": "P", "text": t}]}) for t in ("part", "whole")]
+    monkeypatch.setattr(run_vlm, "call", lambda c, max_tokens=0: (replies.pop(0), {}))
+    monkeypatch.setattr(run_vlm, "left_out", lambda els, page: ["lost"] * 5 if els[0]["text"] == "part" else [])
+    run_vlm.run_doc(pdf, "v4", tmp_path, progress=lambda *a: None)
+    saved = json.loads((tmp_path / "a_p1.json").read_text())
+    assert "whole" in saved["content"] and saved["alone"] and not replies
+
+    # a saved reading that skipped text is read again, once, and kept if that fails
+    saved.pop("alone")
+    saved["content"] = saved["content"].replace("whole", "part")
+    (tmp_path / "a_p1.json").write_text(json.dumps(saved))
+
+    def fail(c, max_tokens=0):
+        raise OSError("down")
+    monkeypatch.setattr(run_vlm, "call", fail)
+    r = run_vlm.run_doc(pdf, "v4", tmp_path, progress=lambda *a: None)
+    assert not r["errors"] and "part" in json.loads((tmp_path / "a_p1.json").read_text())["content"]

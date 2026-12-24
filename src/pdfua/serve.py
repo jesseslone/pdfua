@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 MAX_UPLOAD = 200 * 1024 * 1024
 
@@ -155,7 +155,8 @@ def make_handler(jobs: Jobs, local_only=True):
                 if not d or not d.exists():
                     return self._json({"error": "not ready"}, 404)
                 return self._send(200, d.read_bytes(), "application/pdf",
-                                  {"Content-Disposition": f'attachment; filename="{d.stem}-tagged.pdf"'})
+                                  {"Content-Disposition": "attachment; filename=\"tagged.pdf\"; "
+                                   f"filename*=UTF-8''{quote(d.stem + '-tagged.pdf', safe='')}"})
             self._json({"error": "not found"}, 404)
 
         def do_POST(self):

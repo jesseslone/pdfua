@@ -79,14 +79,17 @@ def find_pdfs(root: Path, backup: Path):
         yield p
 
 
-def backup_and_swap(root: Path, backup: Path, rel: str, new_pdf: Path) -> None:
-    """Copy the original to backup/rel (unless a backup is already there), then replace it."""
+def backup_and_swap(root: Path, backup: Path, rel: str, new_pdf: Path, ours: str | None = None) -> None:
+    """Copy the original to backup/rel, then replace it. A backup of an earlier version of the file is
+    kept under another name. ours: the hash of the file this tool put there itself, which is no original."""
     data = new_pdf.read_bytes()
     if not data.startswith(b"%PDF-"):
         raise ValueError("remediated file is not a PDF")
     original = root / rel
     dest = backup / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and (now := _sha256(original)) != ours and now != (old := _sha256(dest)):
+        dest.replace(dest.with_name(f"{dest.stem}.{old[:12]}{dest.suffix}"))
     if not dest.exists():
         shutil.copy2(original, dest)
     fd, tmp = tempfile.mkstemp(dir=original.parent, suffix=".pdfua.tmp")
@@ -269,7 +272,9 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
             rec.update(action="kept original", why="the file changed while it was being remediated")
         else:
             try:
-                backup_and_swap(root, backup, rel, Path(st["dest"]))
+                before = man["files"].get(rel) or {}
+                backup_and_swap(root, backup, rel, Path(st["dest"]),
+                                before.get("sha256") if before.get("state") == "remediated" else None)
                 rec.update(action="repaired" if mode == "repair" else "replaced", backup=str(backup / rel))
                 if mode == "repair":
                     rec["fixes"] = {k: v for k, v in (st.get("stats") or {}).items()

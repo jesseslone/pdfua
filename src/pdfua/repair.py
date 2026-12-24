@@ -7,7 +7,12 @@ PDF/UA-1 checks fail on is fixed:
   fonts      unembedded fonts get substitutes; missing Unicode maps completed; stale CIDSet/CharSet
   content    painted content outside any tag is marked as an Artifact (page furniture)
   tables     TH cells without a Scope get one (Column in the first row or a THead, else Row)
-  links      annotations without Contents get the text under them
+  links      annotations without Contents get the text under them; a link tagged as something else
+             (a contents entry's Reference) or not at all gets a Link element
+  fields     form fields outside the tags get a Form element beside their label, and a name when
+             they have none or one a form editor left behind ("undefined", "Check Box3")
+  lost text  marked text that no tag refers to is put back beside the text drawn before it
+  contents   a heading inside a TOC element moves in front of it
   formulas   Formula elements without Alt get the text they draw
   figures    Figure elements without Alt get one, written by the vision model from a crop (optional)
 
@@ -36,16 +41,17 @@ SHOW = {"Tj", "TJ", "'", '"'}
 
 def _content_census(path):
     """Text characters drawn inside a tagged MCID, inside an Artifact, or in neither; and the
-    bounding box of every MCID's images and paths (for cropping figures)."""
+    bounding box of every MCID's images and paths (for cropping figures), and where its text starts."""
     from pdfminer.pdfdevice import PDFDevice
     from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
     from pdfminer.pdfpage import PDFPage
-    from pdfminer.utils import apply_matrix_pt
+    from pdfminer.utils import apply_matrix_pt, mult_matrix
 
     class Census(PDFDevice):
         def __init__(self, rsrc):
             super().__init__(rsrc)
             self.stack, self.n, self.boxes = [], {"tagged": 0, "artifact": 0, "untagged": 0}, {}
+            self.starts = {}
 
         def begin_tag(self, tag, props=None):
             m = props.get("MCID") if isinstance(props, dict) else None
@@ -71,7 +77,9 @@ def _content_census(path):
                 (min(b[0], *xs), min(b[1], *ys), max(b[2], *xs), max(b[3], *ys))
 
         def render_string(self, textstate, seq, ncs, graphicstate):
-            k, _ = self._where()
+            k, m = self._where()
+            if m is not None and m not in self.starts:
+                self.starts[m] = apply_matrix_pt(mult_matrix(textstate.matrix, self.ctm), textstate.linematrix)
             self.n[k] += sum(len(o) for o in seq if isinstance(o, bytes))
 
         def render_image(self, name, stream):
@@ -87,7 +95,7 @@ def _content_census(path):
 
     rsrc = PDFResourceManager()
     total = {"tagged": 0, "artifact": 0, "untagged": 0}
-    boxes = []
+    boxes, starts = [], []
     with open(path, "rb") as f:
         for page in PDFPage.get_pages(f):
             dev = Census(rsrc)
@@ -95,7 +103,8 @@ def _content_census(path):
             for k, v in dev.n.items():
                 total[k] += v
             boxes.append(dev.boxes)
-    return total, boxes
+            starts.append(dev.starts)
+    return total, boxes, starts
 
 
 # -- content: untagged paint becomes Artifact --------------------------------------------------
@@ -108,13 +117,17 @@ def _form_has_tags(pdf, res, name):
         return False
 
 
-def artifact_untagged(pdf, pg):
+def artifact_untagged(pdf, pg, seen=None):
     """Wrap painting operators that sit outside every marked-content sequence in /Artifact BMC..EMC.
     A path is wrapped from its first construction operator to its painting operator; text shows are
-    wrapped one by one inside their BT..ET; a Form XObject that carries its own tags is left alone."""
-    pg.contents_coalesce()
+    wrapped one by one inside their BT..ET; a Form XObject that carries its own tags is gone through
+    in the same way. `pg` is a page or such a form."""
+    seen = set() if seen is None else seen
+    form = isinstance(pg, pikepdf.Stream)
+    if not form:
+        pg.contents_coalesce()
     ops = pikepdf.parse_content_stream(pg)
-    res = pg.obj.get("/Resources", Dictionary())
+    res = pg.get("/Resources", Dictionary()) if form else pg.obj.get("/Resources", Dictionary())
     out, depth, start, wrapped = [], 0, None, 0
     art = [pikepdf.ContentStreamInstruction([Name.Artifact], pikepdf.Operator("BMC"))]
     emc = [pikepdf.ContentStreamInstruction([], pikepdf.Operator("EMC"))]
@@ -138,6 +151,10 @@ def artifact_untagged(pdf, pg):
             if op == "Do" and _form_has_tags(pdf, res, ins.operands[0]):
                 start = None
                 out.append(ins)
+                x = res.XObject[ins.operands[0]]
+                if x.objgen not in seen:
+                    seen.add(x.objgen)
+                    wrapped += artifact_untagged(pdf, x, seen)
                 continue
             at = start if (start is not None and op in PAINT) else len(out)
             out[at:at] = art
@@ -148,7 +165,11 @@ def artifact_untagged(pdf, pg):
             continue
         out.append(ins)
     if wrapped:
-        pg.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
+        data = pikepdf.unparse_content_stream(out)
+        if form:
+            pg.write(data)
+        else:
+            pg.obj.Contents = pdf.make_stream(data)
     return wrapped
 
 
@@ -199,6 +220,11 @@ def _mcids(e, pg=None):
                 yield from _mcids(k, pg)
 
 
+def _says(e):
+    """Whether an element has a text alternative; a blank one is none."""
+    return any(str(e.get(k, "")).strip() for k in ("/Alt", "/ActualText"))
+
+
 def _has_attr(e, key):
     a = e.get("/A")
     for d in (a if isinstance(a, Array) else [a]):
@@ -242,6 +268,245 @@ def fix_th_scope(root, rm):
     return n
 
 
+def fix_toc(pdf, rm):
+    """A TOC holds only TOC, TOCI and Caption: a heading (or other element) at its start moves in
+    front of it, any other becomes an entry."""
+    n = 0
+    for toc, par in list(_walk(pdf.Root.StructTreeRoot)):
+        if _std(toc, rm) != "TOC" or not par:
+            continue
+        keep, front = [], []
+        for k in _kids(toc):
+            if not (isinstance(k, Dictionary) and "/S" in k) or _std(k, rm) in ("TOC", "TOCI", "Caption"):
+                keep.append(k)
+                continue
+            n += 1
+            if keep:
+                k.P = item = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.TOCI, P=toc, K=Array([k])))
+                keep.append(item)
+            else:
+                k.P = par[-1]
+                front.append(k)
+        if n:
+            toc.K = Array(keep)
+        if front:
+            kids = _kids(par[-1])
+            at = next(i for i, k in enumerate(kids) if isinstance(k, Dictionary) and k.objgen == toc.objgen)
+            par[-1].K = Array(kids[:at] + front + kids[at:])
+    return n
+
+
+def fix_heading_steps(root, rm):
+    """A heading may not skip a level going down (7.4.2): H1, H4 becomes H1, H2, as the tagger does."""
+    last = n = 0
+    for e, _ in _walk(root):
+        m = re.fullmatch(r"H([1-6])", _std(e, rm))
+        if m:
+            lv = min(int(m[1]), last + 1)
+            if lv != int(m[1]):
+                e.S = Name(f"/H{lv}")
+                n += 1
+            last = lv
+    return n
+
+
+def fix_rows(root, rm):
+    """Only cells may stand in a table row (7.2): anything else moves into the cell before it."""
+    n = 0
+    for tr, _ in list(_walk(root)):
+        if _std(tr, rm) != "TR":
+            continue
+        kids = _kids(tr)
+        cells = [k for k in kids if isinstance(k, Dictionary) and "/S" in k and _std(k, rm) in ("TD", "TH")]
+        stray = [k for k in kids if isinstance(k, Dictionary) and "/S" in k and _std(k, rm) not in ("TD", "TH")]
+        if not cells or not stray:
+            continue
+        home, keep = cells[0], []
+        front = []
+        for k in kids:
+            if any(k is s for s in stray):
+                k.P = home
+                if keep:
+                    home.K = Array(_kids(home) + [k])
+                else:
+                    front.append(k)  # before the first cell: it goes to that cell's start
+                n += 1
+            else:
+                keep.append(k)
+                if isinstance(k, Dictionary) and "/S" in k:
+                    home = k
+        if front:
+            cells[0].K = Array(front + _kids(cells[0]))
+        tr.K = Array(keep)
+    return n
+
+
+def tag_quality(pdf, texts, rm):
+    """What veraPDF does not see in tags kept as they were. Returns warnings in plain words."""
+    pidx = {p.objgen: i for i, p in enumerate(pdf.pages)}
+    total = in_heads = long_heads = heads = 0
+    for e, par in _walk(pdf.Root.StructTreeRoot):
+        own = Dictionary(K=Array([k for k in _kids(e) if not (isinstance(k, Dictionary) and "/S" in k)]),
+                         **({"Pg": e.Pg} if "/Pg" in e else {}))
+        total += sum(len(texts[pidx[g]].get(m, "").strip()) for g, m in _mcids(own) if g in pidx)
+        if re.fullmatch(r"H[1-6]?", _std(e, rm)):
+            n = sum(len(texts[pidx[g]].get(m, "").strip()) for g, m in _mcids(e) if g in pidx)
+            heads += n > 0
+            in_heads += n
+            long_heads += n > 200
+    out = []
+    if total > 400 and not heads:
+        out.append("its tags have no headings, so a reader cannot jump between sections")
+    if long_heads >= 3 or total > 1000 and in_heads > 0.4 * total:
+        out.append(f"{in_heads / max(total, 1):.0%} of its text is tagged as headings ({long_heads} of them whole paragraphs)")
+    return out, heads
+
+
+def _parents(pdf):
+    """The parent tree as a writable number tree; made when missing."""
+    root = pdf.Root.StructTreeRoot
+    if "/ParentTree" not in root:
+        root.ParentTree = pdf.make_indirect(Dictionary(Nums=Array()))
+    return pikepdf.NumberTree(root.ParentTree)
+
+
+def _is_int(k):
+    return isinstance(k, int) or getattr(k, "_type_code", None) == pikepdf.ObjectType.integer
+
+
+def reattach_lost_text(pdf, texts):
+    """Text marked with an MCID that no element refers to is never read. It joins the element that
+    holds the marked text before it on the page (or after it, at the top of a page)."""
+    root = pdf.Root.StructTreeRoot
+    owner = {}
+    for e, _ in _walk(root):
+        for k in _kids(e):
+            pg = e.get("/Pg")
+            if isinstance(k, Dictionary) and k.get("/Type") == "/MCR":
+                pg, k = k.get("/Pg", pg), k.MCID
+            if _is_int(k) and pg is not None:
+                owner[pg.objgen, int(k)] = e
+    tree, n = _parents(pdf), 0
+    for pno, pg in enumerate(pdf.pages):
+        held = [m for g, m in owner if g == pg.objgen]
+        for m in sorted(texts[pno]):
+            if (pg.objgen, m) in owner or not texts[pno][m].strip() or not held:
+                continue
+            near = max((h for h in held if h < m), default=min(held))
+            e = owner[pg.objgen, near]
+            kids = _kids(e)
+            at = next(i for i, k in enumerate(kids) if (_is_int(k) and int(k) == near) or
+                      (isinstance(k, Dictionary) and k.get("/Type") == "/MCR" and int(k.MCID) == near))
+            kids.insert(at + (near < m), Dictionary(Type=Name.MCR, Pg=pg.obj, MCID=m))
+            e.K = Array(kids)
+            owner[pg.objgen, m] = e
+            held.append(m)
+            _set_parent(tree, pg, m, e)
+            n += 1
+    return n
+
+
+def _set_parent(tree, pg, mcid, e):
+    sp = pg.obj.get("/StructParents")
+    if sp is None or int(sp) not in tree:
+        return
+    row = tree[int(sp)]
+    while len(row) <= mcid:
+        row.append(None)
+    row[mcid] = e
+
+
+def place_annotations(pdf, starts, labels):
+    """Every link inside a Link element and every form field inside a Form element (7.18.4, 7.18.5).
+    Returns (links, fields, names given to fields)."""
+    from .tag import SKIP_ANNOTS, _choice, name_fields
+    root = pdf.Root.StructTreeRoot
+    rm, tree = _role_map(pdf), _parents(pdf)
+    owner, held = {}, {}
+    for e, par in _walk(root):
+        for g, m in _mcids(Dictionary(K=Array([k for k in _kids(e) if not (isinstance(k, Dictionary) and "/S" in k)]),
+                                      **({"Pg": e.Pg} if "/Pg" in e else {}))):
+            owner[g, m] = e
+        for k in _kids(e):
+            if isinstance(k, Dictionary) and k.get("/Type") == "/OBJR" and "/Obj" in k:
+                held[k.Obj.objgen] = (e, par)
+    key = max([int(pdf.Root.StructTreeRoot.get("/ParentTreeNextKey", 0)), *(int(k) + 1 for k in tree.keys())])
+    links = fields = 0
+    names = name_fields(pdf, labels)
+
+    def under(e, role):
+        while isinstance(e, Dictionary) and "/S" in e:
+            if _std(e, rm) == role:
+                return True
+            e = e.get("/P")
+        return False
+
+    for pno, pg in enumerate(pdf.pages):
+        for a in pg.obj.get("/Annots", []):
+            sub = str(a.get("/Subtype", "")) if isinstance(a, Dictionary) else "/Popup"
+            if sub in SKIP_ANNOTS or int(a.get("/F", 0)) & 2 or sub not in ("/Link", "/Widget"):
+                continue
+            role = "Link" if sub == "/Link" else "Form"
+            e = held.get(a.objgen, (None, ()))[0]
+            if e is not None and under(e, role):
+                continue
+            el = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name("/" + role), Pg=pg.obj))
+            if sub == "/Widget" and _choice(a) and "/Contents" in a:
+                el.Alt = a.Contents
+            if e is not None:  # tagged, but not as a link or field: the new element takes over its content
+                kids = _kids(e)
+                here = [k for k in kids if isinstance(k, Dictionary) and k.get("/Type") == "/OBJR"]
+                own = [k for k in kids if isinstance(k, Dictionary) and k.get("/Type") == "/OBJR"
+                       and "/Obj" in k and k.Obj.objgen == a.objgen]
+                if len(here) == 1:
+                    el.K, e.K = Array(kids), Array([el])
+                    for g, m in _mcids(Dictionary(K=Array([k for k in kids if not (isinstance(k, Dictionary) and "/S" in k)]),
+                                                  **({"Pg": e.Pg} if "/Pg" in e else {}))):
+                        page = next((p for p in pdf.pages if p.objgen == g), None)
+                        if page is not None:
+                            _set_parent(tree, page, m, el)
+                    for k in kids:
+                        if isinstance(k, Dictionary) and "/S" in k:
+                            k.P = el
+                    if "/Pg" in e:
+                        el.Pg = e.Pg
+                else:
+                    el.K = Array(own)
+                    e.K = Array([el if isinstance(k, Dictionary) and k.get("/Type") == "/OBJR" and "/Obj" in k
+                                 and k.Obj.objgen == a.objgen else k for k in kids])
+                el.P = e
+            else:
+                host = _beside(a, starts[pno], owner, pg.objgen) or next((h for h, _ in _walk(root) if "/S" in h), None)
+                while host is not None and _std(host, rm) in ("Link", "Form", "Span", "Lbl") and "/S" in host.get("/P", {}):
+                    host = host.P
+                if host is None:
+                    continue
+                el.K = Array([Dictionary(Type=Name.OBJR, Obj=a, Pg=pg.obj)])
+                el.P = host
+                host.K = Array(_kids(host) + [el])
+            if "/StructParent" not in a:
+                a.StructParent = key
+                key += 1
+            tree[int(a.StructParent)] = el
+            links += role == "Link"
+            fields += role == "Form"
+    root.ParentTreeNextKey = key
+    return links, fields, names
+
+
+def _beside(a, starts, owner, page):
+    """The element whose text stands nearest: on the annotation's line first, else above it."""
+    x0, y0, x1, y1 = [float(v) for v in a.get("/Rect", [0, 0, 0, 0])]
+    x0, x1, y0, y1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+
+    def far(m):
+        x, y = starts[m]
+        off = max(0, y0 - 4 - y, y - y1 - 2)
+        return (off > 0, off * (1 if y > y1 else 3), abs(x - x0) + (300 if x > x1 else 0))
+    near = sorted((m for m in starts if (page, m) in owner), key=far)
+    return owner[page, near[0]] if near else None
+
+
 # -- the repair --------------------------------------------------------------------------------
 
 def _figure_alt(page_png, box, page_box, dpi):
@@ -276,14 +541,14 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
     src, out = Path(src), Path(out)
     from . import pdfpage, readback
     from .fonts import embed_fonts
-    from .tag import annot_labels, redraw_dingbat_checks, complete_tounicode, complete_tounicode_cid, fix_font_dicts, \
+    from .tag import annot_labels, better_labels, redraw_dingbat_checks, complete_tounicode, complete_tounicode_cid, fix_font_dicts, \
         fix_filespecs, fix_hidden_ocr_fonts
 
     stats = {}
     with pikepdf.open(src) as pdf:
         if "/StructTreeRoot" not in pdf.Root:
             return {"error": "not tagged", "retag_advised": True}
-    census, _ = _content_census(src)
+    census, _, _ = _content_census(src)
     drawn = census["tagged"] + census["untagged"]
     share = census["tagged"] / drawn if drawn else 1.0
     stats["text_in_tags_before"] = round(share, 3)
@@ -293,7 +558,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
 
     tmp = out.with_suffix(".fonts.pdf")
     fst = embed_fonts(src, tmp)  # copies when every font is embedded
-    stats["fonts_substituted"] = fst.get("fonts_substituted", 0)
+    stats["fonts_embedded"] = fst.get("fonts_substituted", 0)
 
     with pikepdf.open(tmp) as pdf:
         root = pdf.Root.StructTreeRoot
@@ -301,13 +566,22 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         stats["artifacts_marked"] = sum(artifact_untagged(pdf, pg) for pg in pdf.pages)
         stats["th_scope_added"] = fix_th_scope(root, rm)
 
+        stats["lost_text_reattached"] = reattach_lost_text(pdf, readback.page_mcid_text(tmp))
+        stats["toc_elements_moved"] = fix_toc(pdf, rm)
+        stats["heading_levels_fixed"] = fix_heading_steps(root, rm)
+        stats["row_contents_fixed"] = fix_rows(root, rm)
+
         # links and other annotations need Contents (7.18.1, 7.18.5)
+        labels = {}
+        if any(pg.obj.get("/Annots") for pg in pdf.pages):
+            with pdfpage.open_pdf(tmp) as fdoc:
+                labels = annot_labels(pdf, list(fdoc))
+                if vlm:
+                    better_labels(pdf, list(fdoc), labels)
         need = any("/Contents" not in a for pg in pdf.pages for a in pg.obj.get("/Annots", [])
                    if isinstance(a, Dictionary) and a.get("/Subtype") not in ("/Widget", "/Popup"))
         n = 0
         if need:
-            with pdfpage.open_pdf(tmp) as fdoc:
-                labels = annot_labels(pdf, list(fdoc))
             for pno, pg in enumerate(pdf.pages):
                 for a in pg.obj.get("/Annots", []):
                     if not isinstance(a, Dictionary) or "/Contents" in a or \
@@ -320,12 +594,15 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
                     a.Contents = String(t or str(a.get("/Subtype", "/Annotation")).lstrip("/"))
                     n += 1
         stats["annotation_contents_added"] = n
+        if labels:
+            stats["links_tagged"], stats["fields_tagged"], stats["fields_named"] = \
+                place_annotations(pdf, _content_census(tmp)[2], labels)
 
         # formulas and figures without a text alternative
         formulas = [e for e, _ in _walk(root) if _std(e, rm) == "Formula"
-                    and "/Alt" not in e and "/ActualText" not in e]
+                    and not _says(e)]
         figures = [e for e, _ in _walk(root) if _std(e, rm) == "Figure"
-                   and "/Alt" not in e and "/ActualText" not in e]
+                   and not _says(e)]
         pidx = {p.objgen: i for i, p in enumerate(pdf.pages)}
         if formulas:
             texts = readback.page_mcid_text(tmp)
@@ -336,7 +613,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         stats["formula_alt_added"] = len(formulas)
         fig_done = fig_model = 0
         if figures:
-            _, boxes = _content_census(tmp)
+            _, boxes, _ = _content_census(tmp)
             fdoc = pdfpage.open_pdf(tmp) if vlm else None
             pngs = {}
             for e in figures:
@@ -366,6 +643,16 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         stats["figure_alt_added"] = fig_done
         stats["figure_alt_by_model"] = fig_model
         stats["figure_alt_placeholder"] = fig_done - fig_model
+
+        # layers: the configuration needs a name (7.10)
+        oc = pdf.Root.get("/OCProperties")
+        if isinstance(oc, Dictionary):
+            for c in [oc.get("/D"), *(oc.get("/Configs") or [])]:
+                if isinstance(c, Dictionary) and not str(c.get("/Name", "")).strip():
+                    c.Name = String("Default")
+
+        stats["pages"] = len(pdf.pages)
+        stats["tag_warnings"], stats["headings"] = tag_quality(pdf, readback.page_mcid_text(tmp), rm)
 
         # document-level entries
         if "/Lang" not in pdf.Root or not str(pdf.Root.Lang).strip():
@@ -412,7 +699,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         pdf.save(out, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate,
                  force_version="1.7" if v >= "2" or not re.fullmatch(r"1\.[0-7]", v) else None)
     tmp.unlink(missing_ok=True)
-    after, _ = _content_census(out)
+    after, _, _ = _content_census(out)
     d = after["tagged"] + after["untagged"]
     stats["text_in_tags"] = round(after["tagged"] / d, 3) if d else 1.0
     stats["text_marked_artifact"] = after["artifact"] - census["artifact"]

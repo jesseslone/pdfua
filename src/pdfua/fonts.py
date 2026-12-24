@@ -7,6 +7,7 @@ Provides:
 """
 from __future__ import annotations
 
+import io
 import logging
 import subprocess
 from pathlib import Path
@@ -729,8 +730,39 @@ def _fix_embedded_font_widths(font_dict: Any, fd: Any) -> bool:
     return changed
 
 
+def _cid_widths(cid_font: Any) -> dict[int, float]:
+    """The widths a composite font declares, by code (/W)."""
+    out: dict[int, float] = {}
+    w = cid_font.get("/W")
+    w = [v.get_object() if hasattr(v, "get_object") else v for v in (w.get_object() if hasattr(w, "get_object") else w or [])]
+    i = 0
+    while i + 1 < len(w):
+        if isinstance(w[i + 1], list):
+            for k, v in enumerate(w[i + 1]):
+                out[int(w[i]) + k] = float(v.get_object() if hasattr(v, "get_object") else v)
+            i += 2
+        elif i + 2 < len(w):
+            for c in range(int(w[i]), min(int(w[i + 1]), int(w[i]) + 65535) + 1):
+                out[c] = float(w[i + 2])
+            i += 3
+        else:
+            break
+    return out
+
+
+def _glyph_numbers_fit(tt: Any, cid_font: Any, used: set[int]) -> bool:
+    """Whether the codes used can be taken as glyph numbers of this font: every one of them exists
+    there, stands for a character, and is as wide as the PDF says."""
+    declared, order = _cid_widths(cid_font), tt.getGlyphOrder()
+    known = set((tt.getBestCmap() or {}).values())
+    scale = 1000 / tt["head"].unitsPerEm
+    return bool(used) and all(
+        c < len(order) and order[c] in known and c in declared
+        and abs(tt["hmtx"][order[c]][0] * scale - declared[c]) <= 2 for c in used)
+
+
 def _fix_type0_cid_font(
-    font: Any, writer: PdfWriter, detail_log: list[dict[str, Any]],
+    font: Any, writer: PdfWriter, detail_log: list[dict[str, Any]], used: set[int] | None = None,
 ) -> bool:
     """Fix Type0/CID fonts: add CIDToGIDMap and embed font if missing.
 
@@ -785,7 +817,14 @@ def _fix_type0_cid_font(
     normalized = _normalize_font_name(clean_name)
     liberation_basename = FONT_MAP.get(normalized)
 
-    if liberation_basename is None:
+    import os
+
+    real = find_installed(clean_name)
+    if real is not None and real[0].suffix.lower() == ".ttf":
+        font_path = real[0]
+    elif (os.environ.get("PDFUA_EMBED_FONTS") or "installed").lower() != "substitute":
+        font_path = None  # another font is used only when asked for, as with simple fonts
+    elif liberation_basename is None:
         font_path = _fc_match_font(clean_name)
     else:
         font_path = resolve_font_path(liberation_basename)
@@ -815,6 +854,24 @@ def _fix_type0_cid_font(
         tu_obj = tounicode.get_object() if hasattr(tounicode, "get_object") else tounicode
         if hasattr(tu_obj, "get_data"):
             cid_to_unicode = _parse_tounicode_cmap(tu_obj.get_data())
+
+    # A code with no letter would be drawn as an empty box. Without a complete table of letters the
+    # codes are glyph numbers of the font named: use them as they are when the widths agree, and
+    # otherwise leave the font alone (it is reported, and the page keeps its look).
+    drawn = {c for c in (used or set()) if c}
+    by_number = None
+    if any(cid_to_unicode.get(c) not in sub_cmap for c in drawn):
+        for path, face in ([real] if real else []) + [(font_path, 0)]:
+            data = installed_font_bytes(path, face, set())
+            if data and _glyph_numbers_fit(TTFont(io.BytesIO(data)), cid_font, drawn):
+                by_number = data
+                font_path = path
+                break
+        if by_number is None:
+            tt.close()
+            detail_log.append({"base_font": base_font, "action": "skipped",
+                               "reason": "its codes cannot be matched to letters"})
+            return False
 
     # Determine CID range from /W array on CIDFont
     max_cid = max(cid_to_unicode.keys()) if cid_to_unicode else 0
@@ -848,7 +905,10 @@ def _fix_type0_cid_font(
         map_data[cid * 2] = (gid >> 8) & 0xFF
         map_data[cid * 2 + 1] = gid & 0xFF
 
-    tt_bytes = font_path.read_bytes()
+    tt_bytes = by_number or installed_font_bytes(font_path, 0, set())
+    if tt_bytes is None:
+        detail_log.append({"base_font": base_font, "action": "skipped", "reason": "embedding not permitted"})
+        return False
     tt.close()
 
     # Create font stream
@@ -869,7 +929,7 @@ def _fix_type0_cid_font(
         cid_font[NameObject("/FontDescriptor")] = cid_fd
 
     cid_fd[NameObject("/FontFile2")] = writer._add_object(font_stream)
-    cid_font[NameObject("/CIDToGIDMap")] = writer._add_object(gidmap_stream)
+    cid_font[NameObject("/CIDToGIDMap")] = NameObject("/Identity") if by_number else writer._add_object(gidmap_stream)
 
     detail_log.append({
         "base_font": base_font,
@@ -949,12 +1009,12 @@ def _iter_font_dicts(writer: PdfWriter):
                 yield from from_appearance(a["/AP"])
 
 
-def embed_fonts_in_writer(writer: PdfWriter) -> dict[str, Any]:
+def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = None) -> dict[str, Any]:
     """Embed substitute fonts directly into an existing PdfWriter.
 
     Operates on the writer's pages in-place — no clone, no separate write pass.
     Call this after clone_document_from_reader but before writing the output.
-    Returns a stats dict.
+    `used`: the codes each composite font draws, by font name. Returns a stats dict.
     """
     substituted = 0
     failed = 0
@@ -982,8 +1042,10 @@ def embed_fonts_in_writer(writer: PdfWriter) -> dict[str, Any]:
             font_subtype = str(font.get("/Subtype", ""))
             if font_subtype == "/Type0":
                 try:
-                    if _fix_type0_cid_font(font, writer, detail_log):
-                        substituted += 0  # not a substitution, just a fix
+                    name = str(font.get("/BaseFont", "")).lstrip("/")
+                    if _fix_type0_cid_font(font, writer, detail_log, (used or {}).get(name)) \
+                            and detail_log[-1]["action"].startswith("type0_embedded"):
+                        substituted += 1
                 except Exception:
                     pass
                 continue
@@ -1157,7 +1219,14 @@ def embed_fonts(
     writer = PdfWriter()
     writer.clone_document_from_reader(reader)
 
-    stats = embed_fonts_in_writer(writer)
+    import pikepdf
+
+    from .tag import _used_cids
+    used: dict[str, set[int]] = {}
+    with pikepdf.open(input_pdf) as pdf:
+        for f, codes in _used_cids(pdf):
+            used.setdefault(str(f.get("/BaseFont", "")).lstrip("/"), set()).update(codes)
+    stats = embed_fonts_in_writer(writer, used)
 
     if stats["fonts_substituted"] > 0:
         output_pdf.parent.mkdir(parents=True, exist_ok=True)

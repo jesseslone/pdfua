@@ -36,6 +36,47 @@ def detect_lang(text, default="en-US"):
     return REGION[best]
 
 
+def passage_lang(text):
+    """The language of one passage when its common words leave no doubt, else None."""
+    words = [w.lower() for w in WORD.findall(text)]
+    if len(words) < 8:
+        return None
+    hits = sorted(((sum(WEIGHT[w] for w in words if w in s) / len(words), k) for k, s in STOP.items()), reverse=True)
+    seen = {w for w in words if w in STOP[hits[0][1]]}  # one word said often proves little
+    return hits[0][1] if hits[0][0] > 0.12 and hits[0][0] > 1.6 * hits[1][0] and len(seen) >= 3 else None
+
+
+def mark_passages(pages, text_of, lang) -> int:
+    """Give the passages written in another language than the document that language (e["lang"]), so they
+    are read with the right voice. Only when it is plain: several passages of it, a hundred words in all.
+    A short text (a list entry) goes with the passages on both sides of it, a heading with the one under it."""
+    main = lang.split("-")[0].lower()
+    els = [e for page in pages for e in page if isinstance(e, dict) and str(e.get("role")) not in ("Artifact", "Figure", "Formula", "Table")]
+    found = [passage_lang(text_of(e)) for e in els]
+    if main not in STOP:
+        return 0
+    words = {}
+    for e, k in zip(els, found):
+        if k and k != main:
+            words.setdefault(k, []).append(len(text_of(e).split()))
+    sure = {k for k, n in words.items() if len(n) >= 4 and sum(n) >= 100}
+    if not sure:
+        return 0
+    n = 0
+    for i, (e, k) in enumerate(zip(els, found)):
+        if k is None:
+            before = next((x for x in reversed(found[:i]) if x), None)
+            after = next((x for x in found[i + 1:] if x), None)
+            k = before if before == after else None
+            head = [bool(re.fullmatch(r"H[1-6]", str(x.get("role")))) for x in els[max(0, i - 1):i + 2]]
+            if k is None and i and head == [False, True, False]:
+                k = found[i + 1]  # a lone heading goes with the passage right under it (a pair may be in two languages)
+        if k in sure:
+            e["lang"] = REGION[k]
+            n += 1
+    return n
+
+
 JUNK_TITLE = re.compile(r"^(untitled|document\d*|microsoft (word|powerpoint) - .*|.*\.(docx?|pptx?|xlsx?|pdf|indd|qxd))$", re.I)
 
 

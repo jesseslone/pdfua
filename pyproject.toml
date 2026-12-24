@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdfua"
-version = "0.2.1"
+version = "0.3.0"
 description = "Tag existing PDFs for accessibility (PDF/UA) with a vision model, on any OpenAI-compatible endpoint"
 readme = "README.md"
 license = {text = "MIT"}

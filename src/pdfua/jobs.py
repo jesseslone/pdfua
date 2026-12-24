@@ -134,7 +134,7 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])
                 + (f"; and {len(short) - 5} more" if len(short) > 5 else ""))
-        for suffix in (".repaired.pdf", ".stage1.pdf"):
+        for suffix in (".~source.pdf", ".~stage1.pdf"):
             p = dest.with_suffix(suffix)
             if p.exists():
                 p.unlink()

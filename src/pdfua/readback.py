@@ -6,6 +6,7 @@ text of each element's marked content. Prints an outline; --json for machine use
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 
@@ -13,6 +14,7 @@ import pikepdf
 from pdfminer.pdfdevice import PDFDevice
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
+from pdfminer.utils import apply_matrix_norm, apply_matrix_pt, mult_matrix
 
 
 class MCDevice(PDFDevice):
@@ -20,41 +22,72 @@ class MCDevice(PDFDevice):
 
     def __init__(self, rsrc):
         super().__init__(rsrc)
-        self.stack, self.text, self.pos, self.last = [], {}, {}, None
+        self.said = []  # the text given for a piece in place of its letters: read once, at its first letter
+        self.stack, self.text, self.end, self.last, self.ctm = [], {}, {}, None, (1, 0, 0, 1, 0, 0)
+
+    def set_ctm(self, ctm):
+        self.ctm = ctm
+
+    @staticmethod
+    def _apart(a, b):
+        """Whether text starting at b reads as a new word after text that ended at a: on another line, or
+        after a gap. Many files place every few letters by a position of their own."""
+        if a is None:
+            return True
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        along, off = dx * a[2] + dy * a[3], abs(dy * a[2] - dx * a[3])
+        size = min(a[4], b[4])
+        return off > 0.3 * size or not -0.5 * size < along < 0.15 * size
 
     def begin_tag(self, tag, props=None):
         m = props.get("MCID") if isinstance(props, dict) else None
         self.stack.append(m)
+        said = props.get("ActualText") if isinstance(props, dict) and m is None else None
+        self.said.append(None if said is None else said.decode("utf-16", "ignore") if said[:2] in (b"\xfe\xff", b"\xff\xfe")
+                         else said.decode("latin-1") if isinstance(said, bytes) else str(said))
 
     def end_tag(self):
         if self.stack:
             self.stack.pop()
+            self.said.pop()
 
     def render_string(self, textstate, seq, ncs, graphicstate):
         m = next((x for x in reversed(self.stack) if x is not None), None)
-        if m is None:
-            return
-        font = textstate.font
-        out = []
+        font, size, scale = textstate.font, textstate.fontsize, textstate.scaling * 0.01
+        mat, (x, y) = mult_matrix(textstate.matrix, self.ctm), textstate.linematrix
+        out, adv, upright = [], 0.0, font.is_vertical()
         for obj in seq:
             if isinstance(obj, bytes):
                 for cid in font.decode(obj):
+                    adv += font.char_width(cid) * size + textstate.charspace + (textstate.wordspace if cid == 32 else 0)
                     try:
                         out.append(font.to_unichr(cid))
                     except Exception:
                         pass
-            elif isinstance(obj, (int, float)) and obj < -250 and out and not out[-1].isspace():
-                out.append(" ")  # a kerning gap wider than a quarter em is a word space (TeX sets no spaces)
+            elif isinstance(obj, (int, float)):
+                adv -= obj * 0.001 * size
+                if obj < -250 and out and not out[-1].isspace():
+                    out.append(" ")  # a kerning gap wider than a quarter em is a word space (TeX sets no spaces)
+        ex, ey = (x, y + adv) if upright else (x + adv * scale, y)
+        textstate.linematrix = (ex, ey)
+        ux, uy = apply_matrix_norm(mat, (0, 1) if upright else (1, 0))
+        n = math.hypot(ux, uy) or 1
+        em = abs(size) * math.hypot(*apply_matrix_norm(mat, (0, 1)))
+        start = (*apply_matrix_pt(mat, (x, y + textstate.rise)), ux / n, uy / n, em or 1)
+        end = (*apply_matrix_pt(mat, (ex, ey + textstate.rise)), ux / n, uy / n, em or 1)
+        if m is None:
+            return
         new = "".join(out)
+        k = next((k for k, v in enumerate(self.said) if v is not None), None)
+        if k is not None:
+            new, self.said[k] = self.said[k], ""
         prev = self.text.get(m, "")
-        # a show operator placed by a new text position starts a new word, as a reader infers from the gap
-        pos = (tuple(textstate.matrix), tuple(textstate.linematrix))
-        if prev and new and pos != self.pos.get(m) and not prev[-1].isspace() and not new[0].isspace() \
-                and not prev.endswith("-"):
+        if prev and new and not prev[-1].isspace() and not new[0].isspace() \
+                and new[0] != "\u00ad" and not prev.endswith("-") and self._apart(self.end.get(m), start):
             new = " " + new
-        elif not prev and new and pos != self.last and not new[0].isspace():
-            new = " " + new  # the first text of a tagged run, set at a new position: a word boundary
-        self.pos[m] = self.last = pos
+        elif not prev and new and new[0] != "\u00ad" and not new[0].isspace() and self._apart(self.last, start):
+            new = " " + new  # the first text of a tagged run: a word boundary
+        self.end[m] = self.last = end
         self.text[m] = prev + new
 
 
@@ -86,7 +119,8 @@ def walk(path):
 
         def flush():
             nonlocal parts, first
-            text = re.sub(r"\s+", " ", "".join(parts)).strip()
+            text = re.sub("\u00ad\\s*", "", "".join(parts))  # a soft hyphen only breaks the line: the word is one
+            text = re.sub(r"\s+", " ", text).strip()
             if first or text:
                 out.append({"depth": depth, "role": s, "page": pg, "text": text, "el": list(el.objgen)})
             parts, first = [], False

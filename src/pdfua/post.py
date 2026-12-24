@@ -39,8 +39,14 @@ def load(content: str):
     s = content.strip()
     try:
         o = json.loads(s[s.find("{"): s.rfind("}") + 1])
-        if isinstance(o, dict):
-            return o.get("doc_title"), o.get("elements")
+        if isinstance(o, dict) and "elements" in o:
+            return o.get("doc_title"), o["elements"]
+    except Exception:
+        pass
+    try:  # the bare list of elements, without its wrapper
+        o = json.loads(s[s.find("["): s.rfind("]") + 1])
+        if isinstance(o, list) and all(isinstance(e, dict) for e in o):
+            return None, o
     except Exception:
         pass
     return salvage(s)
@@ -106,8 +112,37 @@ def repair(doc_title, els):
     return out
 
 
+def join_title_lines(doc_title, els):
+    """A cover sets its title over several lines, and the model lists each as a passage of its own:
+    when lines that follow one another spell out the document's title, they are one element."""
+    def flat(t):
+        return re.sub(r"[\W_]+", "", str(t or "").lower())
+    want = flat(doc_title)
+    if len(want) < 8:
+        return els
+    for i in range(len(els)):
+        got = ""
+        for j in range(i, len(els)):
+            e = els[j]
+            if not re.fullmatch(r"P|H[1-6]", str(e.get("role"))) or not flat(e.get("text")):
+                break
+            got += flat(e.get("text"))
+            if not want.startswith(got):
+                break
+            if got == want and j > i:
+                run = els[i:j + 1]
+                boxes = [e["bbox"] for e in run if isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4]
+                title = {"role": "H1", "text": " ".join(str(e["text"]).strip() for e in run)}
+                if boxes:
+                    title["bbox"] = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                                     max(b[2] for b in boxes), max(b[3] for b in boxes)]
+                return els[:i] + [title] + els[j + 1:]
+    return els
+
+
 def clean(doc_title, els):
     els = repair(doc_title, [e for e in els if isinstance(e, dict)])
+    els = join_title_lines(doc_title, els)
     # 1. the H1 is whichever element carries the document title; nothing else is H1
     if doc_title:
         tt = _t(re.sub(r"^(subject|title|memo title)\s*:\s*", "", str(doc_title), flags=re.I))
@@ -139,14 +174,21 @@ def clean(doc_title, els):
                 els.insert(els.index(host) + 1, title_el)
             else:
                 # not transcribed as content (e.g. the title block was marked Artifact): add it;
-                # one_title() later drops it on pages where it only repeats a running header
+                # one_title() later drops it on pages where it only repeats a running header.
+                # A title that is nowhere on this page is remembered from another one: not added
+                if not any(_contains(_t(e.get("text")), tt) or _f1(tt, _t(e.get("text"))) >= 0.6 for e in els):
+                    return _first_continues(els)
                 k = next((i for i, e in enumerate(els) if str(e.get("role")) in ("H2", "H3", "LI")), len(els))
                 els.insert(k, title_el)
     else:
         for e in els:
             if e.get("role") == "H1":
                 e["role"] = "P"
-    # 2. continuation is only possible for the first content element on the page
+    return _first_continues(els)
+
+
+def _first_continues(els):
+    """Continuation is only possible for the first content element on the page."""
     first = True
     for e in els:
         if str(e.get("role")).lower() == "artifact":
@@ -166,9 +208,9 @@ _MARK = [
     (re.compile(r"^\d+(?:\.\d+){2}"), "decimal2"),  # 1.1.1 sits below 1.1
     (re.compile(r"^\d+\.\d+"), "decimal"),
     (re.compile(r"^\d+[.)]"), "num_dot"),
-    (re.compile(r"^[IVX]+\."), "upper_roman"),
-    (re.compile(r"^[A-Z]\."), "upper_alpha"),
-    (re.compile(r"^[ivx]+\."), "lower_roman"),
+    (re.compile(r"^[IVX]+[.)]"), "upper_roman"),
+    (re.compile(r"^[A-Z][.)]"), "upper_alpha"),
+    (re.compile(r"^[ivx]+[.)]"), "lower_roman"),
     (re.compile(r"^[a-z][.)]"), "lower_alpha"),
     (re.compile(r"^[•▪·▸○◦–—\-\*]"), "bullet"),
 ]
@@ -204,6 +246,56 @@ def _walk(stack, style, prev):
         return d, style
     stack.append(style)
     return len(stack) - 1, style
+
+
+def columns_in_turn(els):
+    """The left column, then the right, where the model listed two columns of text by height, going
+    back and forth between them. Only where the passages of the two sides do not line up in rows,
+    as they do in a table, a set of cards or the same text in two languages."""
+    def box(e):
+        b = e.get("bbox")
+        ok = isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b)
+        return b if ok else None
+
+    def zigzag(run, right):
+        text = [(box(els[i]), right[i], els[i]) for i in run if box(els[i]) and els[i].get("role") != "Figure"]
+        sides = [[t for t in text if t[1] == s] for s in (False, True)]
+        turns = sum(a[1] != b[1] for a, b in zip(text, text[1:]))
+        long = min((sum(len(str(t[2].get("text") or "").split()) for t in s) for s in sides), default=0) >= 150
+        if (turns < 3 or min(map(len, sides)) < 2) if long else (turns < 5 or min(map(len, sides)) < 4):
+            return False  # a few long passages a side show two columns as well as many short ones
+        def head(s):  # one heading, at the top: a section to a side
+            return [bool(re.fullmatch(r"H[1-6]", str(t[2].get("role")))) for t in s] == [True] + [False] * (len(s) - 1)
+        if long and all(map(head, sides)):
+            return True
+        for one, other in (sides, sides[::-1]):
+            tops = [t[0][1] for t in one][long:]  # both columns start at the same height anyway
+            if any(b < a - 6 for a, b in zip(tops, tops[1:])) or \
+                    sum(any(abs(y - t[0][1]) <= 5 for t in other) for y in tops) >= 0.5 * len(tops) or \
+                    sum(len(str(t[2].get("text") or "").split()) for t in one) < 80:
+                return False
+        return True
+
+    body = [i for i, e in enumerate(els) if e.get("role") != "Artifact"]
+    for gutter in sorted({box(els[i])[0] for i in body if box(els[i])})[1:]:
+        run, right = [], {}
+        for i in body + [None]:
+            b = box(els[i]) if i is not None else None
+            if i is not None and (b is None and run or b and (b[2] <= gutter + 4 or b[0] >= gutter - 4)):
+                right[i] = b[0] >= gutter - 4 if b else right[run[-1]]  # no place given: with the one before
+                run.append(i)
+                continue
+            if run and zigzag(run, right):
+                def note(j):  # a footnote under the left column stays at the page's end
+                    return bool(re.match(r"\s*(\d{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[*†‡§¶]+)\s*[^\W\d_]", str(els[j].get("text") or ""))) \
+                        and els[j].get("role") in ("P", "Note") and box(els[j]) and box(els[j])[1] > 700
+                order = sorted(run, key=lambda j: (note(j), right[j]))  # keeps the order within each side
+                new = list(els)
+                for at, j in zip(run, order):
+                    new[at] = els[j]
+                return new
+            run, right = [], {}
+    return els
 
 
 def one_title(pages):
@@ -256,10 +348,32 @@ def relevel(pages):
             elif r == "LI":
                 lab = e.get("label") or e.get("text")
                 st = marker_style(lab)
+                read = e.get("level")
                 d, st = _walk(lstack, st, lprev)
                 lprev[st] = _letter(lab)
                 e["level"] = min(4, d + 1)
+                e["_read"] = int(read) if str(read).isdigit() else 1
+        _nest_as_read(els)
     return pages
+
+
+def _nest_as_read(els):
+    """Bullets and unmarked items say nothing about their depth, and the model sees the page: an item it
+    read as deeper than one above it belongs to that item. Its boxes are too loose to check this with.
+    Numbered items keep the depth their numbering gives."""
+    path = []  # (level as read, level) of the items this one could belong to
+    for e in els:
+        r = str(e.get("role") or "")
+        read = e.pop("_read", 1)
+        if re.fullmatch(r"H[1-6]", r):
+            path = []
+        if r != "LI":
+            continue
+        while path and path[-1][0] >= read:
+            path.pop()
+        if path and marker_style(e.get("label") or e.get("text")) in (None, "bullet"):
+            e["level"] = min(4, path[-1][1] + 1)
+        path.append((read, e["level"]))
 
 
 KIND = re.compile(r"\s*([A-Za-z]{3,})\s+([IVXLCDM]+|[ivxlcdm]+|\d+|[A-Z])(?![\w.])", re.U)
@@ -312,3 +426,73 @@ def label_then_title(pages):
             elif r.lower() not in ("artifact", "note") and str(e.get("text") or "").strip():
                 prev = None
     return pages
+
+
+def missing_outline(pages):
+    """Fill in headings only where a document has none of that kind, so nothing the model decided is
+    overruled. Without a title, a short first line above the first section is the title. Without any
+    section, at least three short labels at one left edge, each opening a list, are the sections."""
+    body = [(p, e) for p, els in enumerate(pages) for e in els
+            if str(e.get("role")).lower() != "artifact" and (str(e.get("text") or "").strip() or e.get("rows"))]
+    heads = [e for _, e in body if re.fullmatch(r"H[1-6]", str(e.get("role")))]
+    n = 0
+    if len(heads) >= 2 and not any(e["role"] == "H1" for e in heads):
+        p, e = body[0]
+        words = str(e.get("text") or "").split()
+        if p == 0 and e["role"] == "P" and 2 <= len(words) <= 20 and not str(e["text"]).rstrip().endswith((":", ",", ";")) \
+                and not re.match(r"\W*(to|from|dear|date)\b", str(e["text"]), re.I):
+            e["role"] = "H1"
+            n += 1
+    if len(heads) == 1 and heads[0]["role"] == "H1":
+        labels = []
+        for (_, a), (_, b) in zip(body, body[1:]):
+            t = str(a.get("text") or "").strip()
+            if a["role"] == "P" and b["role"] == "LI" and 1 <= len(t.split()) <= 12 and t[:1].isupper() \
+                    and not re.search(r"[.;,!?]$|_{3}", t) and isinstance(a.get("bbox"), list) and len(a["bbox"]) == 4 \
+                    and not re.search(r"\b(is|are|was|were|include|includes|including|following|may|must|shall|should|will|can)\b", t, re.I):
+                labels.append(a)
+        edge = [a["bbox"][0] for a in labels]
+        same = [a for a in labels if sum(abs(a["bbox"][0] - x) <= 10 for x in edge) >= 3]
+        for a in same:
+            a["role"] = "H2"
+            n += 1
+    return n
+
+
+LABEL = re.compile(r"\s*(table|figure|fig|chart|exhibit)\.?\s+[A-Z]?[-.]?\d+(?:[-.]\d+)*[A-Za-z]?\s*[.:]?(?=\s|$)", re.I)
+
+
+def titles_of_objects(pages):
+    """The printed title of a table or figure ("Table 2. Peak flows", or "Table A-2." with its title on
+    the next line) standing next to it is its caption, not a heading of the document."""
+    n = 0
+    for els in pages:
+        body = [e for e in els if str(e.get("role")).lower() != "artifact"]
+        gone = []
+        for k, e in enumerate(body):
+            m = LABEL.match(str(e.get("text") or ""))
+            if not m or not re.fullmatch(r"H[1-6]|P|Caption", str(e.get("role"))):
+                continue
+            kind = "Table" if m.group(1).lower() == "table" else "Figure"
+            bare = not str(e["text"])[m.end():].strip()
+            nxt = body[k + 1] if k + 1 < len(body) else {}
+            j = k + 2  # the object, after a title and perhaps a line in brackets ("(in thousands)")
+            if j < len(body) and re.fullmatch(r"\(.*\)", str(body[j].get("text") or "").strip(), re.S):
+                j += 1
+            if bare and re.fullmatch(r"H[1-6]|P|Caption", str(nxt.get("role"))) and j < len(body) \
+                    and body[j].get("role") == kind and len(str(nxt.get("text") or "").split()) <= 30:
+                for x in body[k + 1:j]:
+                    e["text"] = f"{str(e['text']).strip()} {str(x['text']).strip()}"
+                    a, b = e.get("bbox"), x.get("bbox")
+                    if all(isinstance(v, list) and len(v) == 4 for v in (a, b)):
+                        e["bbox"] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    gone.append(id(x))
+                e["role"] = "Caption"
+                n += 1
+            elif re.fullmatch(r"H[1-6]", str(e["role"])) and not bare \
+                    and kind in (nxt.get("role"), body[k - 1].get("role") if k else None):
+                e["role"] = "Caption"
+                n += 1
+        if gone:
+            els[:] = [e for e in els if id(e) not in gone]
+    return n

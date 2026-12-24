@@ -106,6 +106,7 @@ class Page:
         self.rect = Rect(0, 0, h, w) if self.rotation in (90, 270) else Rect(0, 0, w, h)
         self._chars = None
         self._words = None
+        self._gray = None
 
     # -- rendering
     @_locked
@@ -125,6 +126,36 @@ class Page:
         box = (int(r.x0 * sc), int(r.y0 * sc), int(r.x1 * sc) + 1, int(r.y1 * sc) + 1)
         px = list(img.crop(box).getdata())
         return sum(v < 160 for v in px) / len(px) if px else 0.0
+
+    @_locked
+    def print_size(self, r: "Rect", long=False) -> float | None:
+        """Print size of the line of text in r (page space), measured on the page's picture: a scan has no
+        fonts to ask. From the top of the capitals to the line the letters stand on, as points of type."""
+        sc = min(200 / 72, 4000 / max(self.rect.width, self.rect.height, 1))
+        if self._gray is None:
+            self._gray = self._page.render(scale=sc, rotation=0).to_pil().convert("L")
+        im = self._gray
+        x0, y0 = max(0, int((r.x0 - 4) * sc)), max(0, int((r.y0 - 6) * sc))
+        x1, y1 = min(im.width, int((r.x1 + 4) * sc)), min(im.height, int((r.y1 + 6) * sc))
+        x1 = min(x1, x0 + 6 * (y1 - y0))  # the start of the line: a page can be slightly askew
+        if x1 - x0 < 10 or y1 - y0 < 8:
+            return None
+        w, px = x1 - x0, im.crop((x0, y0, x1, y1)).tobytes()
+        rows = [sum(v < 150 for v in px[k:k + w]) for k in range(0, len(px), w)]
+        runs, top = [], None
+        for y, v in enumerate(rows + [0]):
+            if v >= 2 and top is None:
+                top = y
+            elif v < 2 and top is not None:
+                if y - top >= 8:
+                    runs.append((top, y))
+                top = None
+        if not runs:
+            return None
+        a, b = runs[0] if long else min(runs, key=lambda q: abs(q[0] + q[1] - len(rows)))
+        line = rows[a:b]
+        base = max(i for i, v in enumerate(line) if v >= 0.35 * max(line))
+        return round((base + 1) / sc / 0.7, 1)
 
     # -- characters
     @_locked

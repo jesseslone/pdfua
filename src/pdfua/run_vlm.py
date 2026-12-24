@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -148,7 +150,8 @@ def _call(content, max_tokens=16000):
         except urllib.error.HTTPError as e:
             if e.code < 500 and e.code != 429 or attempt == RETRIES:
                 raise
-        except (urllib.error.URLError, TimeoutError, OSError, FuturesTimeout):
+        except (urllib.error.URLError, TimeoutError, OSError, FuturesTimeout,
+                http.client.HTTPException, json.JSONDecodeError):  # a reply cut off on the way
             if attempt == RETRIES:
                 raise
         time.sleep(min(60, 5 * 3 ** attempt))  # 5 s, 15 s, 45 s
@@ -191,6 +194,91 @@ def file_id(pdf: Path) -> str:
     return hashlib.sha256(Path(pdf).read_bytes()).hexdigest()[:16]
 
 
+def _words(t) -> set:
+    return set(re.findall(r"[^\W\d_]{4,}", str(t).lower()))
+
+
+def of_previous_page(els, page, before, prev_els=None) -> bool:
+    """The model is shown the previous page for context, and now and then transcribes that one.
+    True when a reading's words fit the page before clearly better than its own page; on a scan,
+    which has no words of its own to compare, when it repeats the previous reading."""
+    def said(e):
+        return _words(" ".join(f"{x.get('text') or ''} {x.get('rows') or ''}" for x in e or []))
+    got, own = said(els), _words(page.text())
+    if len(got) < 15:
+        return False
+    if len(own) < 15:
+        old = said(prev_els)
+        return len(old) >= 15 and len(got & old) >= 0.9 * max(len(got), len(old))
+    fits = len(got & own) / len(got)
+    if fits < 0.6 and len(got & _words(before.text())) / len(got) > fits + 0.1:
+        return True
+    # pages about the same things share most of their words, but not their sentences
+    runs = set().union(*(_runs(f"{x.get('text') or ''}") for x in els or []))
+    here, there = _runs(page.text()), _runs(before.text())
+    return len(runs) >= 30 and len(runs & here) < 0.4 * len(runs) and len(runs & there) > 0.7 * len(runs)
+
+
+def _runs(t, n=3) -> set:
+    """Every n words in a row."""
+    w = re.findall(r"[^\W_]+", str(t).lower())
+    return {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+
+
+def copied(els, page, before) -> list[int]:
+    """Elements of a reading that belong to the page before: this page's own text has no trace of them
+    and that page's text has them whole."""
+    here, there = _runs(page.text()), _runs(before.text())
+    if len(here) < 20:
+        return []  # a scan or a picture: nothing to compare with
+    out = []
+    for i, e in enumerate(els or []):
+        if not isinstance(e, dict) or str(e.get("role")) in ("Artifact", "Figure"):
+            continue
+        cells = [str(c) for r in e.get("rows") or [] for c in (r if isinstance(r, list) else [r])]
+        r = _runs(e.get("text") or " ".join(cells))
+        if len(r) >= 4 and len(r & here) <= 0.1 * len(r) and len(r & there) >= 0.8 * len(r):
+            out.append(i)
+    return out
+
+
+def _letters(t) -> list:
+    return re.findall(r"[^\W\d_]{3,}", str(t).lower())
+
+
+def left_out(els, page) -> list[str]:
+    """Lines of the page's own text that a reading has no trace of, when there are enough of them to
+    matter. Now and then the model skips a column or some paragraphs, and those words would end up
+    in whichever passages stand nearest."""
+    have = "".join(_letters(" ".join(f"{e.get('text') or ''} {e.get('alt') or ''} {e.get('rows') or ''}"
+                                     for e in els or [])))
+    lines = {}
+    for w in page.words():
+        if 0 <= w[0] and w[2] <= page.rect.width and 0 <= w[1] and w[3] <= page.rect.height:
+            lines.setdefault(w[5:7], []).append(w[4])
+    out, compared = [], 0
+    for ws in lines.values():
+        t = _letters(" ".join(ws))
+        if len(t) >= 4:
+            compared += 1
+            if not any("".join(t[i:i + 3]) in have for i in range(len(t) - 2)):
+                out.append(" ".join(ws))
+    return out if len(out) >= 4 or len(out) >= 3 and len(out) >= 0.1 * compared else []
+
+
+def _alone(page, variant):
+    """A reading of this page shown by itself: (reply, usage), or None when it is of no use."""
+    text = prompts.V1 + (prompts.TITLE_FIELD if variant in ("v4", "v5", "v6", "v7") else "")
+    c, usage = call([img(page), {"type": "text", "text": text}])
+    return (c, usage) if parse(c) else None
+
+
+def _save(out, **reading):
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(reading))
+    tmp.replace(out)
+
+
 def run_doc(pdf: Path, variant: str, outdir: Path, progress=None):
     """progress(page_index, page_count, status), status one of "cached", "reading", "done", "error".
     Returns {"errors": {page: why}, "partial": [pages]} (pages count from 1): a page in "errors" has
@@ -221,6 +309,23 @@ def _run_doc(d, pdf, variant, outdir, progress):
                 prev = None
             if src == out and (not isinstance(prev, dict) or prev.get("source") != src_id):
                 prev = None  # another file's reading under the same name
+        if prev is not None and src == out and i > 0 and not prev.get("alone") and \
+                of_previous_page(parse(prev["content"]), page, d[i - 1], prev_els):
+            prev = None  # saved by a version that did not check
+        if prev is not None and src == out and not prev.get("alone") and variant != "v0" and \
+                (lost := left_out(parse(prev["content"]), page)):  # also saved before this check existed
+            say(i, len(d), "reading")
+            try:
+                new = _alone(page, variant)
+                if new and len(left_out(parse(new[0]), page)) < len(lost):
+                    prev = {**prev, "usage": new[1], "content": new[0]}
+                prev["alone"] = True  # asked once: not again on every run
+                _save(out, **prev)
+            except NotConfigured:
+                pass  # tagging from saved readings needs no model
+            except Exception as e:  # the saved reading still serves
+                if progress is None:
+                    print(out, "ERROR", e, flush=True)
         if prev is not None:
             if parse(prev["content"], salvage=False) is None:
                 partial.append(i + 1)
@@ -266,6 +371,13 @@ def _run_doc(d, pdf, variant, outdir, progress):
                     if not parse(c):
                         raise ValueError("the model's reply was not usable")
                     partial.append(i + 1)
+            alone = i > 0 and of_previous_page(parse(c), page, d[i - 1], prev_els)
+            lost = [] if alone or variant == "v0" else left_out(parse(c), page)
+            if alone or lost:  # it read the wrong picture, or skipped part: show it this page only
+                new = _alone(page, variant)
+                if new and (alone or len(left_out(parse(new[0]), page)) < len(lost)):
+                    c, usage = new
+                alone = True
         except NotConfigured:
             raise
         except Exception as e:  # keep going; a rerun fills the gap
@@ -277,9 +389,8 @@ def _run_doc(d, pdf, variant, outdir, progress):
             prev_tail, prev_els = None, None
             continue
         failed_in_a_row = 0
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"source": src_id, "secs": round(time.time() - t, 1), "usage": usage, "content": c}))
-        tmp.replace(out)
+        _save(out, source=src_id, secs=round(time.time() - t, 1), usage=usage,
+              **({"alone": True} if alone else {}), content=c)
         els = parse(c) or []
         prev_tail = json.dumps(els[-4:], ensure_ascii=False)
         prev_els = els

@@ -3,6 +3,8 @@
     pdfua tag IN.pdf [IN2.pdf ...] --out DIR     read each page with the model, then tag
     pdfua readback TAGGED.pdf                     print the structure a screen reader gets
     pdfua repair IN.pdf OUT.pdf                   fix a tagged PDF, keeping its tags
+    pdfua review TAGGED.pdf [...]                 list possible problems a validator can't see, for a person
+    pdfua outdated [--redo]                       files an older version made that this one would do better
     pdfua scan DIR --backup BAK [--dry-run]       remediate a folder tree in place, originals to BAK
     pdfua restore DIR --backup BAK                put the originals back
     pdfua serve [--out DIR]                       a local web page: drop PDFs in, watch progress
@@ -133,19 +135,24 @@ class Progress:
                   "table headers and alt text.", file=self.stream)
 
 
-def cmd_tag(a):
-    from . import worklog
-    from .jobs import process
-
-    out = Path(a.out)
+def _expand(paths):
     pdfs = []
-    for p in map(Path, a.pdfs):  # a folder means the PDFs directly in it
+    for p in map(Path, paths):  # a folder means the PDFs directly in it
         pdfs += sorted(q for q in p.iterdir() if q.suffix.lower() == ".pdf") if p.is_dir() else [p]
     if not pdfs:
         sys.exit("no PDFs found")
     missing = [p for p in pdfs if not p.is_file()]
     if missing:
         sys.exit("not found: " + ", ".join(map(str, missing)))
+    return pdfs
+
+
+def cmd_tag(a):
+    from . import worklog
+    from .jobs import process
+
+    out = Path(a.out)
+    pdfs = _expand(a.pdfs)
     seen = {}
     for p in pdfs:
         if (q := seen.setdefault(p.stem.casefold(), p)) is not p:
@@ -220,7 +227,7 @@ def cmd_repair(a):
     worklog.add("repair", a.pdf, a.out, {
         "stats": r, "verapdf": v[0] if v else None, "rules": v[1] if v else [],
         "made_by": worklog.made_by(bool(r.get("figure_alt_by_model"))),
-        "problems": [f"{n} image(s) got only a placeholder description"] if (n := r.get("figure_alt_placeholder")) else [],
+        "problems": ([f"{n} image(s) got only a placeholder description"] if (n := r.get("figure_alt_placeholder")) else []) + r.get("tag_warnings", []),
         "notes": [LOSS[k] for k in protection(Path(a.pdf))]})
     if a.json:
         print(json.dumps(r))
@@ -229,10 +236,51 @@ def cmd_repair(a):
         print(f"note: {LOSS[k]}")
     if r.get("figure_alt_placeholder"):
         print(f"needs a look: {r['figure_alt_placeholder']} image(s) got only the placeholder description \"Figure\"")
-    fixes = ", ".join(f"{k.replace('_', ' ')} {v_}" for k, v_ in r.items() if isinstance(v_, int) and v_ and not isinstance(v_, bool))
+    for w in r.get("tag_warnings", []):
+        print(f"note: {w}; `pdfua tag` makes new tags")
+    fixes = ", ".join(f"{k.replace('_', ' ')} {v_}" for k, v_ in r.items() if k not in ("pages", "headings") and isinstance(v_, int) and v_ and not isinstance(v_, bool))
     print(f"{a.out}: PDF/UA {v[0] if v else 'not checked (veraPDF missing)'}" + (f"; fixed: {fixes}" if fixes else ""))
     if v and v[1]:
-        print("still failing: " + ", ".join(v[1]))
+        print("still failing: " + ", ".join(v[1]) + ". `pdfua tag` makes new tags instead")
+
+
+def cmd_review(a):
+    from . import review, run_vlm
+    pdfs = _expand(a.pdfs)
+    status = 0
+    for pdf in pdfs:
+        try:
+            r = review.review(pdf, progress=lambda n, of: print(f"  {pdf.name}: page {n} of {of}", file=sys.stderr))
+        except run_vlm.NotConfigured:
+            raise
+        except Exception as e:
+            print(f"{pdf.name}: not reviewed: {e}", file=sys.stderr)
+            status = 1
+            continue
+        out = Path(a.out) if a.out else pdf.parent
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{pdf.stem}-review.json").write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+        (out / f"{pdf.stem}-review.md").write_text(review.report(r), encoding="utf-8")
+        print(f"{pdf.name}: {len(r['problems'])} possible problem{'s' * (len(r['problems']) != 1)}, {out / (pdf.stem + '-review.md')}")
+    sys.exit(status)
+
+
+def cmd_outdated(a):
+    from . import __version__, outdated
+    found = outdated.outdated()
+    if not found:
+        print(f"nothing in the work log would gain from pdfua {__version__}")
+    failed = 0
+    for x in found:
+        print(f"{x['output']}\n    made by {x['pdfua'] or 'an unknown version'}; now better: {'; '.join(x['why'])}"
+              + (f"\n    cannot be redone: {x['blocked']}" if x["blocked"] else ""))
+        if a.redo and x["redo"]:
+            r = outdated.redo(x, a.lang)
+            failed += not r["done"]
+            print("    redone" if r["done"] else f"    kept as it was: {r['why']}")
+    if found and not a.redo and any(x["redo"] for x in found):
+        print(f"\n{sum(x['redo'] for x in found)} can be done again from the original: pdfua outdated --redo")
+    sys.exit(1 if failed else 0)
 
 
 def cmd_serve(a):
@@ -259,6 +307,8 @@ def main(argv=None):
     for name in ("pdfminer", "pikepdf", "fontTools"):
         logging.getLogger(name).setLevel(logging.ERROR)
     ap = argparse.ArgumentParser(prog="pdfua", description="Tag PDFs for accessibility (PDF/UA) with a vision model.")
+    from . import __version__
+    ap.add_argument("--version", action="version", version=f"pdfua {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("tag", help="read pages with the model and write tagged PDFs")
     t.add_argument("pdfs", nargs="+", help="PDF files, or folders of them")
@@ -275,6 +325,16 @@ def main(argv=None):
     rp.add_argument("--no-vlm", action="store_true", help="no model calls: untitled figures get a placeholder")
     rp.add_argument("--json", action="store_true")
     rp.set_defaults(func=cmd_repair)
+    rv = sub.add_parser("review", help="compare finished PDFs with their pages and list possible problems for a person")
+    rv.add_argument("pdfs", nargs="+", help="tagged PDF files, or folders of them")
+    rv.add_argument("--out", help="folder for the reports (default: beside each PDF)")
+    rv.set_defaults(func=cmd_review)
+
+    od = sub.add_parser("outdated", help="list files an older version made that this one would do better")
+    od.add_argument("--redo", action="store_true", help="do them again from their originals")
+    od.add_argument("--lang", default="auto")
+    od.set_defaults(func=cmd_outdated)
+
     sc = sub.add_parser("scan", help="remediate every PDF under a folder in place, keeping backups")
     sc.add_argument("folder")
     sc.add_argument("--backup", required=True, help="where originals are copied (same relative paths)")
