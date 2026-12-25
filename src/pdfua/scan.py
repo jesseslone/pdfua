@@ -197,41 +197,55 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
     if root in backup.parents:
         report["warnings"].append("the backup folder is inside the scanned folder. If that folder is public (a website), "
                                   "so are the originals and the record of what was fixed; choose a private folder")
-    todo = []
-    for p in find_pdfs(root, backup):
+    lock = __import__("threading").Lock()
+
+    def check(p):
+        """What to do with a file: (path, name, hash, "tag" or "repair", failed rules), or a report line."""
         rel = str(p.relative_to(root))
-        h = _sha256(p)
+        try:
+            h = _sha256(p)
+        except OSError as e:
+            return {"file": rel, "action": "failed", "why": f"could not be read: {e}"}
         ent = man["files"].get(rel)
         if ent and ent.get("sha256") == h and ent.get("state") in ("remediated", "accessible"):
-            report["files"].append({"file": rel, "action": "skipped", "why": f"already {ent['state']}"})
-            continue
+            return {"file": rel, "action": "skipped", "why": f"already {ent['state']}"}
         state, rules = tag_state(p)
+        if state == "accessible":
+            with lock:
+                man["files"][rel] = {"sha256": h, "state": "accessible", "checked": _now()}
+                if not dry_run:
+                    save_manifest(backup, man)
+            return {"file": rel, "action": "skipped", "why": "already passes PDF/UA"}
         try:
-            lost = protection(p) if state != "accessible" else []
+            lost = protection(p)
         except Exception:  # unreadable: reported when it is tagged
             lost = []
         if lost:
-            report["files"].append({"file": rel, "action": "kept original",
-                                    "why": "; ".join(LOSS[k] for k in lost) + ". Use `pdfua tag` to make a separate copy"})
-            continue
-        if state == "accessible":
-            man["files"][rel] = {"sha256": h, "state": "accessible", "checked": _now()}
-            report["files"].append({"file": rel, "action": "skipped", "why": "already passes PDF/UA"})
-            continue
+            return {"file": rel, "action": "kept original",
+                    "why": "; ".join(LOSS[k] for k in lost) + ". Use `pdfua tag` to make a separate copy"}
         # someone tagged it: their tags are kept and only the failing rules are fixed (repair),
         # unless --retag-tagged asks for a fresh tagging
-        todo.append((p, rel, h, "repair" if state == "tagged" and not retag_tagged else "tag", rules))
-    if not dry_run:
-        save_manifest(backup, man)
+        return p, rel, h, "repair" if state == "tagged" and not retag_tagged else "tag", rules
+
+    pdfs = list(find_pdfs(root, backup))  # listed first: files are replaced while the scan runs
     if dry_run:
-        for _, rel, _, mode, rules in todo:
-            report["files"].append({"file": rel, "action": "would repair" if mode == "repair" else "would tag",
-                                    **({"why": "tagged, fails " + ", ".join(rules[:6])} if rules else {})})
+        with ThreadPoolExecutor(max(1, jobs)) as ex:
+            for got in ex.map(check, pdfs):
+                if isinstance(got, tuple):
+                    _, rel, _, mode, rules = got
+                    got = {"file": rel, "action": "would repair" if mode == "repair" else "would tag",
+                           **({"why": "tagged, fails " + ", ".join(rules[:6])} if rules else {})}
+                report["files"].append(got)
         return _finish(report, backup, dry_run)
+    save_manifest(backup, man)
 
-    lock = __import__("threading").Lock()
-
-    def one(item):
+    def one(p):
+        # checked here, not all beforehand: the model starts on the first file while others are checked
+        item = check(p)
+        if isinstance(item, dict):
+            with lock:
+                report["files"].append(item)
+            return item
         p, rel, h, mode, _ = item
         out = work / hashlib.sha1(rel.encode()).hexdigest()[:12]
         out.mkdir(parents=True, exist_ok=True)
@@ -300,7 +314,7 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
         return rec
 
     with ThreadPoolExecutor(max(1, jobs)) as ex:
-        list(ex.map(one, todo))
+        list(ex.map(one, pdfs))
     if work.is_dir() and not any(work.iterdir()):
         work.rmdir()
     return _finish(report, backup, dry_run)

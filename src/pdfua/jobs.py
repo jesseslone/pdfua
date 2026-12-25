@@ -2,12 +2,18 @@
 command line and the local web page."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 STAGES = ("queued", "reading", "checking", "tagging", "validating", "done", "failed")
+
+
+# each check starts a Java program of its own: a few at a time, however many files are in work
+_VERAPDF = threading.BoundedSemaphore(max(1, min(4, os.cpu_count() or 1)))
 
 
 def verapdf(path: Path):
@@ -15,7 +21,8 @@ def verapdf(path: Path):
     exe = shutil.which("verapdf")
     if not exe:
         return None
-    r = subprocess.run([exe, "-f", "ua1", "--format", "text", "-v", str(path)], capture_output=True, text=True)
+    with _VERAPDF:
+        r = subprocess.run([exe, "-f", "ua1", "--format", "text", "-v", str(path)], capture_output=True, text=True)
     lines = r.stdout.strip().splitlines()
     if not lines:
         return ("ERROR", [])
@@ -142,7 +149,6 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
 
     try:
         push(st)
-        import os
         dest = out / pdf.name
         if dest.exists() and dest.samefile(pdf):
             raise ValueError("the output would overwrite the input; choose another --out folder")

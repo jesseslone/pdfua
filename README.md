@@ -133,7 +133,7 @@ PDFUA_VLM_TEMPERATURE=
 PDFUA_VLM_TOP_P=
 PDFUA_VLM_SEED=
 PDFUA_VLM_EXTRA_BODY=                         # JSON merged into each request, e.g. {"top_k":20}
-PDFUA_VLM_CONCURRENCY=2                       # documents processed at once
+PDFUA_VLM_CONCURRENCY=2                       # documents processed at once (see "Large batches")
 PDFUA_VLM_TIMEOUT=600                         # seconds per request
 PDFUA_VLM_RETRIES=3
 ```
@@ -143,6 +143,30 @@ few of your own documents before a large run.
 
 Sampling parameters are only sent when set. Many served models ship tuned defaults that work
 better than a forced `temperature: 0`.
+
+### Large batches: how many at once
+
+The default is 2 documents at once, which is safe almost anywhere and slow for hundreds of files. Set
+`PDFUA_VLM_CONCURRENCY`, or `--jobs` for one run. Each document has one model call open at a time, so
+this is also the most calls your endpoint sees. Good places to start:
+
+| Your endpoint | Start with | Then |
+|---|---|---|
+| One consumer GPU, or a server that answers one request at a time | 1 or 2 | More only makes calls wait in line. |
+| A workstation or server GPU, with a server that batches requests | 4 to 10 | Raise it while pages per minute still go up. Set the server's own limit on parallel requests at least as high. |
+| A hosted, OpenAI-compatible API | 10 to 20 | Raise it until you meet your account's rate limit; 64 is the most the web page accepts. |
+
+- **Try 5 to 10 files first**, and look at time, results and cost.
+- **On your own GPU**, parallel requests share its memory. If pages come back cut short, or calls time out,
+  lower the number, or raise `PDFUA_VLM_TIMEOUT`: time spent waiting in the server's line counts.
+- **On a paid API**, expect at least two calls with a picture for each page: the reading and the second
+  look. `PDFUA_SECOND_LOOK=0` leaves out the second, at some cost in reading order. At a rate
+  limit (429), pdfua waits as long as the API asks and goes on. Page readings are saved as they
+  arrive, so a stopped or failed file does not pay for the same pages twice.
+- **pdfua's own computer** needs no GPU. Two cores are enough for about 10 at once; give it more cores and
+  memory for more. In Docker on Windows or a Mac, that is what Docker is allowed to use.
+- **Files that already have tags** are repaired by `scan` with few or no model calls, so an idle endpoint
+  can be normal.
 
 ## Use
 
@@ -269,7 +293,8 @@ which font. Install the real one and run the file again.
 reason is on the same line.
 
 **A long document is slow.** Its pages are read one after another, because each is read with the one
-before it as context. `PDFUA_VLM_CONCURRENCY` speeds up many documents at once, not one long one.
+before it as context. `PDFUA_VLM_CONCURRENCY` speeds up many documents at once, not one long one
+(see [Large batches](#large-batches-how-many-at-once)).
 
 ## Code
 

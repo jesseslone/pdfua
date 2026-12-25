@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import time
 import urllib.error
@@ -84,7 +85,29 @@ def parse(c: str, salvage: bool = True):
 
 TIMEOUT = float(os.environ.get("PDFUA_VLM_TIMEOUT") or 600)  # seconds, whole request
 RETRIES = int(os.environ.get("PDFUA_VLM_RETRIES") or 3)
-_POOL = ThreadPoolExecutor(32)
+RATE_WAIT = 900  # seconds one request keeps trying when the server only says "too many requests"
+_POOL = ThreadPoolExecutor(256)  # threads start as needed; GATE is what limits the calls
+
+
+def _asked_wait(e) -> float | None:
+    """Seconds the server asked for in a Retry-After header (a number or a date), if it did."""
+    v = ((e.headers or {}).get("Retry-After") or "").strip()
+    try:
+        return max(0.0, float(v))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        return max(0.0, parsedate_to_datetime(v).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
+
+
+def _out_of_credit(e) -> bool:
+    try:
+        return bool(re.search(rb"insufficient_quota|billing", e.read(4000)))
+    except Exception:  # noqa: BLE001 - no readable reason given
+        return False
 
 
 def _post(body):
@@ -142,19 +165,32 @@ def _call(content, max_tokens=16000):
         raise NotConfigured("Set PDFUA_VLM_BASE_URL (an OpenAI-compatible .../v1 root) and PDFUA_VLM_MODEL, in the env or .env")
     body = {"model": MODEL, "max_tokens": int(os.environ.get("PDFUA_VLM_MAX_TOKENS") or max_tokens),
             "messages": [{"role": "user", "content": content}], **sampling()}
-    for attempt in range(RETRIES + 1):
+    attempt, limited, began = 0, 0, time.time()
+    while True:
+        wait = None
         try:
             # a hard wall-clock limit: a socket timeout alone does not stop a stalled stream
             r = _POOL.submit(_post, body).result(timeout=TIMEOUT)
             return r["choices"][0]["message"]["content"], r.get("usage")
         except urllib.error.HTTPError as e:
-            if e.code < 500 and e.code != 429 or attempt == RETRIES:
+            if e.code == 429:  # a rate limit passes: wait as long as asked, without using up the retries
+                if _out_of_credit(e):
+                    raise RuntimeError("the endpoint says the account is out of quota or credit") from e
+                asked = _asked_wait(e)
+                wait = asked if asked is not None else min(60, 5 * 2 ** limited)
+                limited += 1
+                if time.time() - began + wait > RATE_WAIT:
+                    raise
+            elif e.code < 500 or attempt == RETRIES:
                 raise
         except (urllib.error.URLError, TimeoutError, OSError, FuturesTimeout,
                 http.client.HTTPException, json.JSONDecodeError):  # a reply cut off on the way
             if attempt == RETRIES:
                 raise
-        time.sleep(min(60, 5 * 3 ** attempt))  # 5 s, 15 s, 45 s
+        if wait is None:
+            wait = min(60, 5 * 3 ** attempt)  # 5 s, 15 s, 45 s
+            attempt += 1
+        time.sleep(wait * random.uniform(1, 1.25))  # spread out, so parallel documents do not all return at once
 
 
 def update_outline(outline, els):
