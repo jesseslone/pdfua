@@ -248,6 +248,9 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
             return item
         p, rel, h, mode, _ = item
         out = work / hashlib.sha1(rel.encode()).hexdigest()[:12]
+        was = man["files"].get(rel) or {}
+        if was.get("state") == "kept" and was.get("pdfua") == __version__:
+            shutil.rmtree(out, ignore_errors=True)  # the same version would do the same: read it afresh
         out.mkdir(parents=True, exist_ok=True)
         if mode == "repair":
             st = _repair_one(p, out, lang, progress)
@@ -306,10 +309,11 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
                 worklog.add("scan", p, p, st, source_sha256=h, backup=str(backup / rel))
             else:
                 man["files"][rel] = {"sha256": h, "state": "failed" if rec["action"] == "failed" else "kept",
-                                     "why": rec.get("why"), "checked": _now()}
+                                     "why": rec.get("why"), "checked": _now(), "pdfua": __version__}
             save_manifest(backup, man)
             report["files"].append(rec)
-        if rec["action"] != "failed":  # a failed file keeps its page readings for the next run
+        # a file that failed or was kept has its page readings kept too, for the next run
+        if rec["action"] in ("replaced", "repaired"):
             shutil.rmtree(out, ignore_errors=True)
         return rec
 

@@ -36,6 +36,8 @@ IMPROVED = [
     ("0.3.2", "contents lists read each page number with its entry; list markers are labels; table words stand in their own cell", lambda r: True),
     ("0.3.3", "titles that differ in a word keep their own words; tables printed without heads are tagged as what they are; blanks to fill in are read as \"blank\"", lambda r: True),
     ("0.3.3", "letters of older Mac-made files that could show as a box are drawn; words a hidden space had split are whole", lambda r: True),
+    ("0.3.5", "statements and captions taken for decoration are read; names printed inside a letterhead's picture are said with it", lambda r: True),
+    ("0.3.5", "check marks, crosses and boxes of a missing symbol font are drawn and read; pages of scanned charts give each chart its own place", lambda r: True),
 ]
 
 

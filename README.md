@@ -267,8 +267,9 @@ PDF/UA requires every font to be inside the file. For each font a PDF names but 
 2. **Otherwise an open look-alike is embedded** (Liberation, fitted to the original letter widths, so
    the layout stays as it was). The report names the fonts it stands in for.
 
-Fonts already inside the PDF are never replaced. Symbol fonts (Symbol, Wingdings, Webdings) and barcode
-fonts have no look-alike, so they are left as they are.
+Fonts already inside the PDF are never replaced. The checks, crosses and boxes of
+Zapf Dingbats are drawn with a small font that comes with pdfua. Other symbol fonts (Symbol, Wingdings,
+Webdings) and barcode fonts have no look-alike, so they are left as they are.
 
 `PDFUA_EMBED_FONTS` changes this: `substitute` (the default) does both steps, `installed` only the
 first, `off` neither. In Docker, `setup.sh` or `setup.ps1` gives the container your fonts
@@ -284,7 +285,8 @@ names the missing font, so install that one and run the file again.
   look-alikes off. Change it to `substitute`.
 - *On Linux without Docker*, install the `fonts-liberation` package to have the look-alikes. Windows
   and macOS do not come with them, but have the fonts most office PDFs name.
-- *Wingdings and other symbol fonts* that are not in the file cannot be added yet.
+- *Wingdings and other symbol fonts* that are not in the file cannot be added yet, except the checks,
+  crosses and boxes of Zapf Dingbats.
 
 **The letters look slightly different from the original.** A look-alike was used; the report says for
 which font. Install the real one and run the file again.

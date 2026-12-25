@@ -30,7 +30,7 @@ from pathlib import Path
 from . import pdfpage
 from .bookmarks import add_bookmarks
 from .forms import unwrap_text_forms
-from .pdfpage import Point, Rect
+from .pdfpage import Matrix, Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
@@ -102,6 +102,7 @@ def unhide_unrepeated_headers(pages):
             t = toks(e)
             if len(t) >= 3 and not any(post._f1(t, o) >= 0.6 or post._contains(o, t) for o in others):
                 e["role"] = "P"
+                e["_unhidden"] = True
                 e.pop("kind", None)
 
 
@@ -407,6 +408,42 @@ def own_boxes(i, e, r) -> list:
     return [(r, t, (i, None, None, int(bool(label))))] if t.strip() else []
 
 
+def _pieces(letters):
+    """Wording in pieces of twelve letters (all of it when shorter), to be looked for on a page."""
+    return [letters[k:k + 12] for k in range(0, max(1, len(letters) - 11), 6)]
+
+
+def words_in_pictures(rdoc, pages, share=0.25):
+    """Names and addresses printed inside the picture at the head of a letter: the model reads them as a
+    header, without a place, and the page's text does not have them. They are said with the picture they
+    stand next to in the reading. Returns how many."""
+    letters = lambda t: re.sub(r"[\W_]", "", str(t)).lower()  # noqa: E731
+    n = 0
+    for page, els in zip(rdoc, pages):
+        have = letters(page.text())
+        if not have or needs_text_layer(page):
+            continue  # a scan gets a text layer
+
+        def pictured(e):
+            t = letters(text_of(e))
+            return (e.get("_unhidden") and e.get("role") == "P" and not e.get("bbox") and len(t) >= 4
+                    and sum(b in have for b in _pieces(t)) < share * len(_pieces(t)))
+        at = [k for k, e in enumerate(els) if pictured(e)]
+        for k in at:
+            near = [j for step in (-1, 1) for j in [next((j for j in range(k + step, len(els) if step > 0 else -1, step) if j not in at), None)]
+                    if j is not None and str(els[j].get("role")) == "Figure"]
+            if not near:
+                continue
+            fig, words = els[near[0]], " ".join(text_of(els[k]).split())
+            alt = str(fig.get("alt") or fig.get("text") or "").strip()
+            if letters(words) not in letters(alt):
+                fig["alt"] = f"{alt.rstrip('.')}. {words}" if alt else words
+            els[k]["_gone"] = True
+            n += 1
+        els[:] = [e for e in els if not e.pop("_gone", None)]
+    return n
+
+
 def missing_text_boxes(page, els, share=0.25, prev_text=""):
     """(box, text, whose) for what is drawn as pixels on a page that also has real text: its box holds ink but
     (almost) no text, and the page's text does not have its wording. It gets invisible text in its box."""
@@ -427,8 +464,7 @@ def missing_text_boxes(page, els, share=0.25, prev_text=""):
         said, ws = letters(t), _norm_words(t)
         if r is None or r.is_empty or len(said) < 4 or 100 * len(re.findall(r"[=^\\\\]|\w_\w", t)) > len(t) and not table:
             continue  # (mathematics is written one way in a reading and another in the file)
-        # its wording, in pieces of twelve letters (all of it when shorter), somewhere on the page
-        bits = [said[k:k + 12] for k in range(0, max(1, len(said) - 11), 6)]
+        bits = _pieces(said)
         if table:  # cell by cell: the file may hold them in another order
             bits = [c for c in (letters(c) for x in e["rows"] for c in (x if isinstance(x, list) else [x])) if len(c) > 2] or bits
         if sum(b in have for b in bits) >= share * len(bits):
@@ -1478,6 +1514,31 @@ def _figure_for(assign, ctm, pg, operands, o):
     return best if best_ov >= 0.5 else None
 
 
+def _figures_on_scan(assign, ctm, pg, operands, fig) -> list:
+    """[(figure, its corners in the image's own space)] when this opaque image is the whole scanned page.
+    None are given when one figure is the page (fig, and no other): then the image as it is belongs to it."""
+    try:
+        xo = pg.obj.Resources.XObject[str(operands[0])]
+        if str(xo.get("/Subtype")) != "/Image" or any(k in xo for k in ("/SMask", "/Mask")) or xo.get("/ImageMask"):
+            return []
+    except Exception:  # noqa: BLE001 - an image that cannot be read stays as it is
+        return []
+    if not ctm[0] * ctm[3] - ctm[1] * ctm[2]:
+        return []
+    m = Matrix(*ctm) * assign.tm
+    back = m.inverse()
+    ir = Rect(0, 0, 1, 1) * m
+    x0, y0, x1, y1 = assign.visible
+    if ir.width * ir.height < 0.8 * (x1 - x0) * (y1 - y0):
+        return []
+    on = []
+    for i, r in assign.figures:
+        c = Rect(max(r.x0, ir.x0), max(r.y0, ir.y0), min(r.x1, ir.x1), min(r.y1, ir.y1))
+        if c.x1 > c.x0 and c.y1 > c.y0 and c.width * c.height >= 0.8 * r.width * r.height:
+            on.append((i, [(q.x, q.y) for q in (Point(x, y) * back for x, y in ((c.x0, c.y0), (c.x1, c.y0), (c.x1, c.y1), (c.x0, c.y1)))]))
+    return [] if fig is not None and len(on) == 1 else on
+
+
 def _unread_text(pdf, pg, operands) -> int:
     """How many pieces of text stand in a graphic that is drawn as one."""
     from .forms import SHOW as shows
@@ -1490,6 +1551,25 @@ def _unread_text(pdf, pg, operands) -> int:
                                                    if isinstance(v, pikepdf.String)) for o, op in pikepdf.parse_content_stream(x)))
     except Exception:  # noqa: BLE001 - an unreadable graphic
         return 0
+
+
+def _blank(raw: bytes, font) -> bool:
+    """Whether a string draws only spaces, by the font's own table of letters when it has one.
+    A code the table does not know is not a space: it may be a letter nobody could read."""
+    if not raw:
+        return True
+    try:
+        wide = font is not None and str(font.get("/Subtype")) == "/Type0"
+        codes = [int.from_bytes(raw[i:i + 2], "big") for i in range(0, len(raw), 2)] if wide else list(raw)
+        table = font.get("/ToUnicode") if font is not None else None
+        if isinstance(table, pikepdf.Stream):
+            from .fonts import _parse_tounicode_cmap
+            known = _parse_tounicode_cmap(table.read_bytes())
+            if any(c in known for c in codes):
+                return all(chr(known[c]).isspace() if known.get(c, -1) in range(0x110000) else False for c in codes)
+        return not wide and all(c == 32 for c in codes)
+    except Exception:  # noqa: BLE001 - a font that cannot be read: count it as text
+        return False
 
 
 def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
@@ -1622,10 +1702,10 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
             glyphs = _glyphs(operands[0] if o == "TJ" else operands[-1:], o == "TJ", fsize, tc, tw, th, fwidths, cwidths)
             placed = glyphs
             if kind == "orphan" and glyphs:
-                # a line indented with spaces has its place where its first letter stands; in a font
-                # with two-byte codes the spaces are a code said three times or more
+                # a line indented with spaces, or opening with a blank to fill in ("______ or, my home
+                # address"), has its place where its first letter stands: after a code said three times or more
                 same = next((n for n, g in enumerate(glyphs) if g[0] != glyphs[0][0]), 0)
-                first = glyphs[same if cwidths and same >= 3 else 0][1]
+                first = glyphs[same if same >= 3 else 0][1]
                 if first - lead > 1 and (at := assign(*apply(m, first, 0)))[0] == "el":
                     (x, y), (kind, idx) = apply(m, first, 0), at
             glyphs = [(cur_font, c, *apply(m, gx, 0)) for c, gx in glyphs]
@@ -1799,11 +1879,30 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                 stats["text_artifact"] += 1
             else:
                 art([(operands, op)])
+                if _blank(raw, fonts.get(cur_font) if cur_font and hasattr(fonts, "get") else None):
+                    continue  # the spaces of an empty line: nothing to read, so nothing left out
                 mark = raw.strip()  # a lone symbol (a map's markers, a chart's points) is drawing, not text
                 stats["text_artifact" if fwidths is not None and len(mark) == 1 and not mark.isalnum() else "text_orphan"] += 1
             continue
         if o in ("Do", "INLINE IMAGE", "BI"):
             fig = None if any(layers) else _figure_for(assign, ctm, pg, operands, o)
+            parts = () if any(layers) or o != "Do" or not getattr(assign, "scan", False) else _figures_on_scan(assign, ctm, pg, operands, fig)
+            if parts:
+                # the page is one image and its figures are parts of it: each gets its part, drawn
+                # again in the same place, so its description belongs to something on the page
+                art([(operands, op)])
+                stats["xobj_artifact"] += 1
+                for i, corners in parts:
+                    out.append(([Name("/Figure"), Dictionary(MCID=mcid)], Operator("BDC")))
+                    out.append(([], Operator("q")))
+                    for n, (x, y) in enumerate(corners):
+                        out.append(([round(x, 6), round(y, 6)], Operator("l" if n else "m")))
+                    out += [([], Operator("h")), ([], Operator("W")), ([], Operator("n")), (operands, op), ([], Operator("Q")), ([], Operator("EMC"))]
+                    x0, y0 = apply(ctm, *corners[0])
+                    mcid_sink.append((i, mcid, x0, y0, None, None, False, 0, False))
+                    mcid += 1
+                    stats["figures_with_image"] = stats.get("figures_with_image", 0) + 1
+                continue
             if fig is not None:
                 # the picture itself becomes the Figure's content, so its Alt describes something
                 x0, y0 = apply(ctm, 0, 0)
@@ -3104,6 +3203,8 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
                 del cfg.AS
     pdf.Root.Lang = String(lang)
     pdf.Root.ViewerPreferences = Dictionary(DisplayDocTitle=True)
+    from .docmeta import modern_metadata
+    modern_metadata(pdf)
     with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
         meta["dc:title"] = title
         meta["pdfuaid:part"] = "1"
@@ -3412,7 +3513,12 @@ def _code_names(font):
 
 TEX_NAMES = {"prime": "\u2032", "negationslash": "\u0338", "turnstileleft": "\u22a2", "circledot": "\u2299",
              "circleplus": "\u2295", "circlemultiply": "\u2297", "openbullet": "\u25e6", "angbracketleft": "\u27e8",
-             "angbracketright": "\u27e9", "bardbl": "\u2016", "ff": "ff", "ffi": "ffi", "ffl": "ffl", "dotlessj": "\u0237"}
+             "angbracketright": "\u27e9", "bardbl": "\u2016", "ff": "ff", "ffi": "ffi", "ffl": "ffl", "dotlessj": "\u0237",
+             # the names Wingdings 2 gives its boxes and marks
+             "xmark": "\u2717", "check": "\u2713", "boxxmark": "\u2612", "boxcheck": "\u2611", "boxx": "\u2612", "boxxbld": "\u2612",
+             **{f"box{i}": "\u2610" for i in range(1, 8)}, **{f"boxbutton{i}": "\u2610" for i in range(1, 4)},
+             **{f"square{i}": "\u25aa" for i in range(1, 8)}, **{f"circle{i}": "\u2022" for i in range(1, 8)},
+             **{f"ring{i}": "\u25cb" for i in range(1, 8)}}
 
 
 # what the common codes of the Wingdings font draw; its glyph names often do not say
@@ -3670,41 +3776,97 @@ def annot_labels(pdf, fpages):
     return out
 
 
-def hidden_body_text(pages, rects, band=0.12, min_words=15):
-    """Pages (from 1) where text the model called a header, footer or decoration looks like body text:
-    it is neither in a margin nor repeated on another page, or it is most of the page.
-    Such text is hidden from screen readers, so a person should confirm it. Returns those pages, and
-    the shorter pieces (page, text) that are too common to stop for but worth listing."""
-    key = lambda e: re.sub(r"[\W\d_]+", " ", text_of(e).lower()).strip()
-    is_art = lambda e: str(e.get("role", "")).lower() == "artifact"
+def running(e, pages, i, page, band=0.12) -> bool:
+    """A header, footer or number: it stands at the top or foot of page i (from 0), and its words
+    (if it has any) are on another page too."""
+    key = lambda x: re.sub(r"[\W\d_]+", " ", text_of(x).lower()).strip()  # noqa: E731
+    r, h = rect_of(e, page), page.rect.height
+    return (str(e.get("role", "")).lower() == "artifact" and r is not None and (r.y1 <= band * h or r.y0 >= (1 - band) * h)
+            and (not key(e) or any(key(x) == key(e) for j, els in enumerate(pages) if j != i for x in els)))
+
+
+def only_running_text(pages, i, page, band=0.12) -> bool:
+    """Page i (from 0) is blank but for its running header, footer or number."""
+    h = page.rect.height
+    return (bool(pages[i]) and all(running(e, pages, i, page, band) for e in pages[i])
+            and page.drawn(Rect(0, band * h, page.rect.width, (1 - band) * h)) < 0.0005)
+
+
+def silenced(pages, rects, band=0.12):
+    """For each page, what the model called a header, footer or decoration though it stands like body
+    text: neither in a margin nor repeated on another page."""
+    key = lambda e: re.sub(r"[\W\d_]+", " ", text_of(e).lower()).strip()  # noqa: E731
+    is_art = lambda e: str(e.get("role", "")).lower() == "artifact"  # noqa: E731
     on = {}
     for i, els in enumerate(pages):
         for e in els:
             if is_art(e):
                 on.setdefault(key(e), set()).add(i)
-    out, short = [], []
-    for i, els in enumerate(pages):
-        odd = art = body = 0
-        bits = []
-        for e in els:
-            n = len(text_of(e).split())
-            if not is_art(e):
-                body += n
+    # a boxed header is worded a little differently on each page (a row left out, another order) and
+    # read as a table on the first: it is the same when most of its pairs of words stand together elsewhere
+    pairs = lambda t: set(zip(w := re.findall(r"[^\W\d_]+", t.lower()), w[1:]))  # noqa: E731
+    said = [set().union(*(pairs(text_of(e)) for e in els)) for els in pages]
+    # (a statement alone on its page may say what a paragraph of another page says; that makes it no header)
+    unsaid = [set().union(*(pairs(text_of(e)) for e in els if e.get("role") != "P")) for els in pages]
+
+    def elsewhere(e, i):
+        p = pairs(text_of(e))
+        others = unsaid if all(map(is_art, pages[i])) else said
+        return len(p) >= 4 and any(len(p & q) >= 0.6 * len(p) for j, q in enumerate(others) if j != i)
+
+    def margin(e, i):
+        r, h, w = rect_of(e, rects[i]), rects[i].rect.height, rects[i].rect.width
+        return r is not None and (r.y1 <= band * h or r.y0 >= (1 - band) * h  # or a strip up the side
+                                  or r.height > 3 * r.width and (r.x1 <= band * w or r.x0 >= (1 - band) * w))
+    return [[e for e in els if is_art(e) and len(on[key(e)]) < 2 and not margin(e, i) and not elsewhere(e, i)]
+            for i, els in enumerate(pages)]
+
+
+def read_silenced(rdoc, pages, min_words=15) -> int:
+    """Decoration that hidden_body_text would hold the file back for is read instead when the page's own
+    text has its words. When the page has none of them and a picture stands there, they are what the model
+    says of the picture (a seal), so they become its description. Returns how many."""
+    letters = lambda t: re.sub(r"[\W_]", "", str(t)).lower()  # noqa: E731
+    n = 0
+    for page, els, odd in zip(rdoc, pages, silenced(pages, list(rdoc))):
+        alone = all(str(e.get("role", "")).lower() == "artifact" for e in els)  # else the page says nothing
+        if not alone and sum(len(text_of(e).split()) for e in odd) < min_words:
+            continue
+        have = letters(page.text())
+        for e in odd:
+            bits, r = _pieces(letters(text_of(e))), rect_of(e, page)
+            printed = sum(b in have for b in bits) / len(bits)
+            if len(text_of(e).split()) < 4:
                 continue
-            art += n
-            r = rect_of(e, rects[i])
-            h = rects[i].rect.height
-            w = rects[i].rect.width
-            margin = r is not None and (r.y1 <= band * h or r.y0 >= (1 - band) * h  # or a strip up the side
-                                        or r.height > 3 * r.width and (r.x1 <= band * w or r.x0 >= (1 - band) * w))
-            if len(on[key(e)]) < 2 and not margin:
-                odd += n
-                if n >= 4:
-                    bits.append((i + 1, " ".join(text_of(e).split())))
-        if odd >= min_words or (art >= min_words and art > body):
+            if printed >= 0.6:
+                e["role"] = "P"
+            elif (printed < 0.25 and r is not None and not needs_text_layer(page) and page.drawn(r) >= 0.02
+                  and not any(r.x0 < (w[0] + w[2]) / 2 < r.x1 and r.y0 < (w[1] + w[3]) / 2 < r.y1 for w in page.words())):
+                e.update(role="Figure", alt=" ".join(text_of(e).split()))
+            else:
+                continue
+            e.pop("kind", None)
+            n += 1
+    return n
+
+
+def hidden_body_text(pages, rects, band=0.12, min_words=15):
+    """Pages (from 1) where text the model called a header, footer or decoration looks like body text
+    (see silenced), or is most of the page.
+    Such text is hidden from screen readers, so a person should confirm it. Returns those pages, and
+    the shorter pieces (page, text) that are too common to stop for but worth listing."""
+    def cells(e):
+        return " ".join(str(c.get("text", "") if isinstance(c, dict) else c) for row in e.get("rows") or [] if isinstance(row, list) for c in row)
+    out, short = [], []
+    for i, (els, odd) in enumerate(zip(pages, silenced(pages, rects, band))):
+        count = lambda es: sum(len(text_of(e).split()) for e in es)  # noqa: E731
+        arts = [e for e in els if str(e.get("role", "")).lower() == "artifact"]
+        art = count(e for e in arts if not running(e, pages, i, rects[i], band))
+        body = count(els) - count(arts) + sum(len(cells(e).split()) for e in els if str(e.get("role", "")).lower() != "artifact")
+        if count(odd) >= min_words or (art >= min_words and art > body):
             out.append(i + 1)
         else:
-            short += bits
+            short += [(i + 1, " ".join(text_of(e).split())) for e in odd if len(text_of(e).split()) >= 4]
     return out, short
 
 
@@ -3764,6 +3926,8 @@ def _run_open(a, opened):
     pages = load_pages(src, Path(a.runs), len(rdoc))
     headings_changed, proofed, tables_seen = _told.headings_changed, _told.proofread, _told.tables_seen
     definition_lists(pages, rdoc)
+    in_pictures = words_in_pictures(rdoc, pages)
+    read_silenced(rdoc, pages)
     replaced = []
     tmp = Path(a.out).with_suffix(".~stage1.pdf")
     with pikepdf.open(rep) as wdoc:
@@ -3785,6 +3949,11 @@ def _run_open(a, opened):
     pdf = pikepdf.open(tmp)
     if "/StructTreeRoot" in pdf.Root:
         del pdf.Root.StructTreeRoot
+    for x in list(pdf.objects):  # a drawing that several pages share keeps no marks of the old structure
+        if isinstance(x, pikepdf.Stream) and x.get("/Subtype") == "/Form" and b"/MCID" in x.read_bytes():
+            x.write(pikepdf.unparse_content_stream(strip_marked(pikepdf.parse_content_stream(x))))
+            if "/StructParents" in x:
+                del x.StructParents
     for pg in pdf.pages:  # links and fields are told apart by their object number, so each needs one
         an = pg.obj.get("/Annots")
         for k, x in enumerate(an if isinstance(an, Array) else []):
@@ -3794,6 +3963,7 @@ def _run_open(a, opened):
              "stray_spaces_dropped": strays}
     per_page = []
     pages_empty = []  # pages that show something but give a screen reader nothing
+    blank = set()  # pages with nothing on them but their running header
     for pno, pg in enumerate(pdf.pages):
         pg.contents_coalesce()
         sink = []
@@ -3803,11 +3973,15 @@ def _run_open(a, opened):
             if isinstance(an, pikepdf.Dictionary) and an.get("/Subtype") == "/Link" and len(an.get("/Rect", [])) == 4:
                 x0, y0, x1, y1 = [float(v) for v in an.Rect]
                 assign.links.append(Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)) * fdoc_pages_rects[pno].matrix)
+        assign.scan = pno in added
         tag_page(pdf, pg, pages[pno], assign, pno, sink, stats, pno in overlaid)
         per_page.append(sink)
         els = pages[pno]
         if not sink and not any(e.get("role") == "Figure" and (e.get("alt") or e.get("text")) for e in els):
             fp = fdoc_pages_rects[pno]
+            if only_running_text(pages, pno, fp):
+                blank.add(pno + 1)
+                continue
             # a page the model read as pure decoration (a cover's colour bands) is fine; one with text,
             # or with something on it the model said nothing about, is not
             said = " ".join(text_of(e) for e in els).split()
@@ -3819,7 +3993,12 @@ def _run_open(a, opened):
     stats["letters_not_written"] = unwritten
     stats["pages_turned"] = turned
     hidden, stats["hidden_short_text"] = hidden_body_text(pages, fdoc_pages_rects)
-    stats["pages_hidden_text"] = [p for p in hidden if p not in pages_empty]
+    stats["pages_hidden_text"] = [p for p in hidden if p not in pages_empty and p not in blank]
+    # pages that are a picture and nothing else (a scanned chart): their description is all that is read
+    said = [[e for e in els if str(e.get("role", "")).lower() != "artifact"] for els in pages]
+    stats["pages_only_pictures"] = [i + 1 for i, els in enumerate(said) if els and all(str(e.get("role")) == "Figure" for e in els)]
+    stats["figures_undescribed"] = sum(str(e.get("role")) == "Figure" and len(str(e.get("alt") or e.get("text") or "").split()) < 3
+                                       for els in said for e in els)
     from .docmeta import detect_lang, mark_passages, meta_title, pick_title
     title = pick_title(pages, text_of, meta_title(pdf), src.stem)
     lang = a.lang
@@ -3829,6 +4008,7 @@ def _run_open(a, opened):
     stats["lang"] = lang
     stats["headings_changed"] = headings_changed
     stats["proofread"] = proofed
+    stats["words_in_pictures"] = in_pictures
     stats["tables_seen"] = tables_seen
     labels = annot_labels(pdf, fdoc_pages_rects)
     better_labels(pdf, fdoc_pages_rects, labels)

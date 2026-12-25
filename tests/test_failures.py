@@ -9,7 +9,7 @@ import pikepdf
 import pytest
 from pikepdf import Array, Dictionary, Name
 
-from pdfua import cli, jobs, run_vlm, scan, serve
+from pdfua import cli, jobs, listen, run_vlm, scan, serve
 
 LINES = ["Heading One", "The quick brown fox jumps over the lazy dog today.", "Clause 7: the penalty is 500 dollars."]
 GOOD = json.dumps({"doc_title": "Heading One", "elements": [
@@ -83,10 +83,14 @@ def test_a_dead_endpoint_is_not_retried_on_every_page(tmp_path, model):
     assert model.calls == 2
 
 
-def test_text_all_marked_as_decoration_is_a_problem(tmp_path, model):
+def _heard(path):
+    return " ".join(listen.listen(path)["lines"][1:])  # (the first is the title)
+
+
+def test_text_all_marked_as_decoration_is_read(tmp_path, model):
     model.reply = HIDDEN
     st = jobs.process(make_pdf(tmp_path / "a.pdf"), tmp_path / "out")
-    assert st["stage"] == "failed" or st["problems"]
+    assert st["problems"] == [] and all(t in _heard(tmp_path / "out" / "a.pdf") for t in LINES)
 
 
 PARTLY_HIDDEN = json.dumps({"elements": [
@@ -99,12 +103,12 @@ def test_body_text_called_a_header_is_a_problem(tmp_path, model):
     # repeated on every page like a real header, but it is most of the page
     st = jobs.process(make_pdf(tmp_path / "a.pdf", pages=3), tmp_path / "out")
     assert any("header, footer or decoration" in p for p in st["problems"])
-    # on one page only: called a header it is restored as a paragraph, called decoration it is flagged
+    # on one page only: called a header it is restored as a paragraph, and so it is when called decoration
     st = jobs.process(make_pdf(tmp_path / "b.pdf"), tmp_path / "out")
     assert st["problems"] == [] and st["stats"]["text_tagged"] == 3
     model.reply = PARTLY_HIDDEN.replace('"header"', '"other"')
     st = jobs.process(make_pdf(tmp_path / "c.pdf"), tmp_path / "out")
-    assert any("header, footer or decoration" in p for p in st["problems"])
+    assert st["problems"] == [] and all(t in _heard(tmp_path / "out" / "c.pdf") for t in LINES)
 
 
 def test_a_decorative_page_is_not_a_problem(tmp_path, model):
@@ -234,6 +238,19 @@ def test_scan_keeps_readings_of_a_failed_file(tmp_path, model, monkeypatch):
     model.reply, model.calls = GOOD, 0
     assert scan.run_scan(tmp_path / "in", tmp_path / "bak")["files"][0]["action"] == "replaced"
     assert model.calls == 1 and not (tmp_path / "bak/.pdfua-work").exists()
+
+
+def test_a_new_version_retries_a_kept_file_without_reading_it_again(tmp_path, model, monkeypatch):
+    monkeypatch.setattr(scan.shutil, "which", lambda _: "/bin/true")
+    monkeypatch.setattr(jobs, "verapdf", lambda p: ("FAIL", ["7.1-3"]))
+    make_pdf(tmp_path / "in/a.pdf", pages=3)
+    again = lambda: (setattr(model, "calls", 0), scan.run_scan(tmp_path / "in", tmp_path / "bak")["files"][0]["action"], model.calls)[1:]
+    assert again() == ("kept original", 3)
+    assert again() == ("kept original", 3)  # the same version: another reading is the only thing that can help
+    monkeypatch.setattr(scan, "__version__", "99.0")
+    monkeypatch.setattr(jobs, "verapdf", lambda p: ("PASS", []))
+    assert again() == ("replaced", 0)       # a fix in pdfua needs no new reading
+    assert not (tmp_path / "bak/.pdfua-work").exists()
 
 
 def test_a_short_hidden_sentence_is_listed(tmp_path, model):

@@ -98,3 +98,37 @@ def test_a_heading_that_says_nothing_is_no_heading(tmp_path):
     with pikepdf.open(tmp_path / "out.pdf") as pdf:
         roles = [str(e.S) for e, _ in _walk(pdf.Root.StructTreeRoot) if "/S" in e]
     assert roles.count("/H2") == 1 and roles.count("/NonStruct") == 1
+
+
+def test_drawing_whose_tag_leads_nowhere_becomes_decoration(tmp_path):
+    """Word tags the lines of a chart's legend, then leaves those tags out of the structure (7.1-3)."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    _tagged(src)
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pg = pdf.pages[0]
+        pg.contents_coalesce()
+        pg.Contents = pdf.make_stream(pg.Contents.read_bytes() + b"\n/Span <</MCID 90>> BDC q 1 0 0 1 100 100 cm 0 0 m 19 0 l S Q EMC"
+                                                                 b"\n/Span <</MCID 91>> BDC BT /F1 12 Tf 72 60 Td (A lost note.) Tj ET 0 0 m 9 0 l S EMC\n")
+        pdf.save(src)
+    repair(src, out, vlm=False)
+    with pikepdf.open(out) as pdf:
+        marks = [(str(o[0]), o[1].get("/MCID") if len(o) > 1 else None)
+                 for o, op in pikepdf.parse_content_stream(pdf.pages[0]) if str(op) in ("BDC", "BMC")]
+    assert 90 not in [m for _, m in marks]      # the line is decoration now
+    assert 91 in [m for _, m in marks]          # the text is kept, and read
+    assert any("A lost note." in (i["text"] or "") for i in readback.walk(out))
+
+
+def test_tags_that_miss_most_of_the_text_are_not_patched(tmp_path):
+    """A chart's numbers marked by Word but left out of the structure: patched in, they would be read as
+    a string of bare numbers and pass veraPDF. Such a file needs new tags."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    _tagged(src)
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pg = pdf.pages[0]
+        lost = "".join(f"\n/Span <</MCID {90 + i}>> BDC BT /F1 9 Tf {72 + 40 * i} 300 Td (about {800 + i} in 20{10 + i}) Tj ET EMC" for i in range(12))
+        pg.Contents = pdf.make_stream(pg.Contents.read_bytes() + lost.encode())
+        pdf.save(src)
+    r = repair(src, out, vlm=False)
+    assert r["retag_advised"] is True and "of the text is inside the existing tags" in r["error"]
+    assert not out.exists()

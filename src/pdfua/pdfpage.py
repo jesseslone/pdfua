@@ -214,7 +214,8 @@ class Page:
         """Share of pixels inside r that stand out from its ground: small grey print too."""
         sc = dpi / 72
         img = self._page.render(scale=sc, rotation=self.turn).to_pil().convert("L")
-        px = img.crop((int(r.x0 * sc), int(r.y0 * sc), int(r.x1 * sc) + 1, int(r.y1 * sc) + 1)).histogram()
+        px = img.crop((max(0, int(r.x0 * sc)), max(0, int(r.y0 * sc)),  # (past the page's edge everything is black)
+                       min(img.width, int(r.x1 * sc) + 1), min(img.height, int(r.y1 * sc) + 1))).histogram()
         ground = max(range(256), key=px.__getitem__)
         return sum(n for v, n in enumerate(px) if abs(v - ground) > 32) / max(1, sum(px))
 

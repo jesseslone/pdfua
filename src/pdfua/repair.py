@@ -40,12 +40,17 @@ SHOW = {"Tj", "TJ", "'", '"'}
 # -- measuring ---------------------------------------------------------------------------------
 
 def _content_census(path):
-    """Text characters drawn inside a tagged MCID, inside an Artifact, or in neither; and the
+    """Text characters drawn inside an MCID the structure refers to, inside an Artifact, or in neither
+    (an MCID that leads nowhere is no tag: nothing in it is read); and the
     bounding box of every MCID's images and paths (for cropping figures), and where its text starts."""
     from pdfminer.pdfdevice import PDFDevice
     from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
     from pdfminer.pdfpage import PDFPage
     from pdfminer.utils import apply_matrix_pt, mult_matrix
+
+    with pikepdf.open(path) as pdf:
+        no = {pg.objgen: i for i, pg in enumerate(pdf.pages)}
+        held = {(no.get(g), m) for g, m in _mcids(pdf.Root.StructTreeRoot)} if "/StructTreeRoot" in pdf.Root else set()
 
     class Census(PDFDevice):
         def __init__(self, rsrc):
@@ -80,6 +85,8 @@ def _content_census(path):
             k, m = self._where()
             if m is not None and m not in self.starts:
                 self.starts[m] = apply_matrix_pt(mult_matrix(textstate.matrix, self.ctm), textstate.linematrix)
+            if k == "tagged" and (self.page, m) not in held:
+                k = "untagged"
             self.n[k] += sum(len(o) for o in seq if isinstance(o, bytes))
 
         def render_image(self, name, stream):
@@ -97,8 +104,9 @@ def _content_census(path):
     total = {"tagged": 0, "artifact": 0, "untagged": 0}
     boxes, starts = [], []
     with open(path, "rb") as f:
-        for page in PDFPage.get_pages(f):
+        for i, page in enumerate(PDFPage.get_pages(f)):
             dev = Census(rsrc)
+            dev.page = i
             PDFPageInterpreter(rsrc, dev).process_page(page)
             for k, v in dev.n.items():
                 total[k] += v
@@ -419,6 +427,37 @@ def reattach_lost_text(pdf, texts):
     return n
 
 
+def lost_drawing(pdf):
+    """Lines and shapes marked with an MCID that no element refers to (Word does this to the legend of a
+    chart) become decoration. Only where nothing but lines is drawn: text and pictures say something, so
+    those stay as they are, and veraPDF reports them if they are still lost."""
+    held = {(pg, m) for pg, m in _mcids(pdf.Root.StructTreeRoot)}
+    n = 0
+    for pg in pdf.pages:
+        ops = list(pikepdf.parse_content_stream(pg))
+        open_, plain = [], []
+        for i, ins in enumerate(ops):
+            op = "INLINE IMAGE" if isinstance(ins, pikepdf.ContentStreamInlineImage) else str(ins.operator)
+            if op in ("BDC", "BMC"):
+                props = ins.operands[1] if len(ins.operands) > 1 else None
+                m = props.get("/MCID") if isinstance(props, Dictionary) else None
+                open_.append([i, None if m is None else int(m), False])
+                for outer in open_[:-1]:
+                    outer[2] = True  # it holds marks of its own
+            elif op == "EMC" and open_:
+                at, m, says = open_.pop()
+                if m is not None and not says and (pg.objgen, m) not in held:
+                    plain.append(at)
+            elif open_ and (op in SHOW and op not in PAINT or op in ("Do", "INLINE IMAGE", "BI")):
+                open_[-1][2] = True
+        for at in plain:
+            ops[at] = pikepdf.ContentStreamInstruction([Name.Artifact], pikepdf.Operator("BMC"))
+        if plain:
+            pg.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(ops))
+            n += len(plain)
+    return n
+
+
 def _set_parent(tree, pg, mcid, e):
     sp = pg.obj.get("/StructParents")
     if sp is None or int(sp) not in tree:
@@ -582,6 +621,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         stats["th_scope_added"] = fix_th_scope(root, rm)
 
         stats["lost_text_reattached"] = reattach_lost_text(pdf, readback.page_mcid_text(tmp))
+        stats["lost_drawing_marked"] = lost_drawing(pdf)
         stats["toc_elements_moved"] = fix_toc(pdf, rm)
         stats["empty_headings_removed"] = empty_headings(pdf, root, rm, readback.page_mcid_text(tmp))
         stats["heading_levels_fixed"] = fix_heading_steps(root, rm)
@@ -691,6 +731,8 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
             pdf.Root.Lang = String(lang)
             stats["lang_set"] = lang
         title = str(pdf.docinfo.get("/Title", "")).strip()
+        from .docmeta import modern_metadata
+        modern_metadata(pdf)
         with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
             title = title or str(meta.get("dc:title", "") or "").strip()
             if not title:

@@ -182,6 +182,8 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
         if hushed := [(p, t) for p, what, t in st["stats"].get("proofread") or [] if what == "hush"]:
             st["notes"].append("silenced as a page number, header or footer: " + "; ".join(f'page {p} "{t[:60]}"' for p, t in hushed[:5])
                                + (f"; and {len(hushed) - 5} more" if len(hushed) > 5 else ""))
+        if only := st["stats"].get("pages_only_pictures"):
+            st["notes"].append(f"nothing but pictures on {_page_list(only)}: the description is all that is read there, so compare it with the picture")
         for suffix in (".~source.pdf", ".~stage1.pdf"):
             p = dest.with_suffix(suffix)
             if p.exists():
@@ -223,6 +225,9 @@ def explain(rules, fonts=()):
 def coverage(stats):
     """Share of the page text that ended up tagged (the rest is marked as decoration)."""
     t, o = stats.get("text_tagged", 0), stats.get("text_orphan", 0)
+    if not t + o and stats.get("figures_with_image") and stats.get("pages_only_pictures") and not (
+            stats.get("figures_undescribed") or stats.get("pages_hidden_text") or stats.get("pages_empty") or stats.get("hidden_short_text")):
+        return 1.0  # only pictures, all described; at most a page number or a header is silent
     if not t + o and stats.get("text_artifact"):
         return 0.0  # every word was taken for a header, footer or decoration
     return t / (t + o) if t + o else None

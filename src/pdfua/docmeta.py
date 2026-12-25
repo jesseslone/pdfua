@@ -1,6 +1,8 @@
 """Document title and language, chosen from what the file and the page readings say."""
 import re
 
+import pikepdf
+
 # Small stopword lists: enough to tell common Latin-script languages apart on a page of text.
 STOP = {
     "en": "the of and to in is that for it with as on are this be by from or an at which not have was",
@@ -96,6 +98,23 @@ def meta_title(pdf):
     if len(t) < 3 or JUNK_TITLE.match(t) or not re.search(r"[^\W\d_]{3}", t):
         return ""
     return t
+
+
+def modern_metadata(pdf):
+    """Acrobat 5 wrote `about` without its rdf: prefix. A strict reader (veraPDF) gives up on such
+    metadata, and with it on the title and the PDF/UA mark. Written the way it has been since."""
+    m = pdf.Root.get("/Metadata")
+    if not isinstance(m, pikepdf.Stream):
+        return
+    old = m.read_bytes()
+
+    def fix(t):
+        if re.search(rb"\srdf:about\s*=", t[0]):
+            return re.sub(rb"""\sabout\s*=\s*('[^']*'|"[^"]*")""", b"", t[0])
+        return re.sub(rb"\sabout(\s*=)", rb" rdf:about\1", t[0], count=1)
+    new = re.sub(rb"<rdf:Description\b[^>]*>", fix, old)
+    if new != old:
+        m.write(new)
 
 
 def pick_title(pages, text_of, meta="", stem=""):
