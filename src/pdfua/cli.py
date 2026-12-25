@@ -118,7 +118,7 @@ class Progress:
             msg += f", {passed} pass veraPDF's PDF/UA-1 checks"
         print(self._c("1", msg) + f"  ->  {out}", file=self.stream)
         for s in failed:
-            why = s.get("error") or (explain(s["rules"]) if s.get("rules") else "veraPDF FAIL")
+            why = s.get("error") or (explain(s["rules"], ((s.get("stats") or {}).get("fonts") or {}).get("not_embedded") or ()) if s.get("rules") else "veraPDF FAIL")
             print(self._c("31", f"  ✗ {s['name']}: {why}"), file=self.stream)
         for s in ok:
             for why in s.get("problems") or []:
@@ -237,12 +237,17 @@ def cmd_repair(a):
         print(f"note: {LOSS[k]}")
     if r.get("figure_alt_placeholder"):
         print(f"needs a look: {r['figure_alt_placeholder']} image(s) got only the placeholder description \"Figure\"")
+    if r.get("font_look_alikes"):
+        from .jobs import stood_in
+        print(f"note: {stood_in(r['font_look_alikes'])}")
     for w in r.get("tag_warnings", []):
         print(f"note: {w}; `pdfua tag` makes new tags")
     fixes = ", ".join(f"{k.replace('_', ' ')} {v_}" for k, v_ in r.items() if k not in ("pages", "headings") and isinstance(v_, int) and v_ and not isinstance(v_, bool))
     print(f"{a.out}: PDF/UA {v[0] if v else 'not checked (veraPDF missing)'}" + (f"; fixed: {fixes}" if fixes else ""))
     if v and v[1]:
-        print("still failing: " + ", ".join(v[1]) + ". `pdfua tag` makes new tags instead")
+        from .jobs import explain
+        fonts_only = all(x.startswith("7.21") for x in v[1])  # new tags would not change those
+        print("still failing: " + explain(v[1], r.get("fonts_not_embedded") or ()) + ("" if fonts_only else ". `pdfua tag` makes new tags instead"))
 
 
 def cmd_review(a):
@@ -390,7 +395,11 @@ def main(argv=None):
     h.add_argument("--json", action="store_true")
     h.set_defaults(func=cmd_listen)
     a = ap.parse_args(argv)
-    a.func(a)
+    from .run_vlm import NotConfigured
+    try:
+        a.func(a)
+    except NotConfigured as e:
+        sys.exit(f"pdfua: {e}")
 
 
 if __name__ == "__main__":

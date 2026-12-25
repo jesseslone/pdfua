@@ -85,6 +85,18 @@ def _proofread(pdf, pages_dir, st):
         st["notes"].append(f"the reading order was not looked at a second time ({type(e).__name__})")
 
 
+def _look_at_tables(pdf, pages_dir, st):
+    """What the tables without heads really are. The file is still tagged if this fails."""
+    from . import pdfpage, tables, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = tables.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"tables without heads on {_page_list(missed)} were not looked at again: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - the tables stand as they were read
+        st["notes"].append(f"tables without heads were not looked at again ({type(e).__name__})")
+
+
 def _review_headings(pdf, pages_dir, st):
     """Settle the heading levels over the whole document. The file is still tagged if this fails."""
     from . import headings, pdfpage, tag
@@ -147,11 +159,14 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             st["stage"] = "checking"
             push(st)
             _proofread(pdf, pages_dir, st)
+            _look_at_tables(pdf, pages_dir, st)
         reviewed = _review_headings(pdf, pages_dir, st)
         st["stage"] = "tagging"
         push(st)
         st["stats"] = tag.run(pdf, pages_dir, dest, lang)
         st["stats"]["headings_reviewed"] = reviewed
+        if fonts := st["stats"]["fonts"]["look_alikes"]:
+            st["notes"].append(stood_in(fonts))
         if turned := st["stats"].get("pages_turned"):
             st["notes"].append(f"turned upright: {_page_list(turned)}, which lay sideways or upside down")
         if short := st["stats"].get("hidden_short_text"):
@@ -182,14 +197,20 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
     return st
 
 
-def explain(rules):
+def stood_in(fonts):
+    return (f"an open look-alike stands in for {', '.join(fonts)}, not installed here or not licensed for "
+            "embedding; the layout is kept")
+
+
+def explain(rules, fonts=()):
     """Failed veraPDF rules, with what to do about the one people meet most."""
     out = "veraPDF rules " + ", ".join(rules)
     if any(r.startswith("7.21.4.1") for r in rules):
-        out += (" (7.21.4.1: a font is not embedded. Install the font the PDF names (in Docker, "
-                "run setup.sh or setup.ps1 to give the container your fonts), or set "
-                "PDFUA_EMBED_FONTS=substitute to use an open look-alike. Symbol fonts such as Wingdings "
-                "are not embedded yet)")
+        names = f" the PDF names ({', '.join(fonts)}) and run this again" if fonts else " the PDF names"
+        out += (f" (7.21.4.1: a font is not embedded. Install the font{'s' if len(fonts) > 1 else ''}{names} (in Docker, "
+                "run setup.sh or setup.ps1 to give the container your fonts). An open look-alike is used "
+                "where there is one, unless PDFUA_EMBED_FONTS is set to installed or off. Symbol and barcode "
+                "fonts have none; see Troubleshooting in the README)")
     return out
 
 

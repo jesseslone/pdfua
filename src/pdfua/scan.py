@@ -180,7 +180,7 @@ def _repair_one(p, out, lang, progress=None):
 
 def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, progress=None,
              retag_tagged=False, server=None):
-    from .jobs import LOSS, coverage, process, protection
+    from .jobs import LOSS, coverage, explain, process, protection
 
     root, backup = Path(root).resolve(), Path(backup).resolve()
     if backup == root:
@@ -259,7 +259,9 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
         if st["stage"] != "done":
             rec.update(action="failed", why=st.get("error") or "tagging failed")
         elif st.get("verapdf") != "PASS":
-            rec.update(action="kept original", why="tagged file did not pass veraPDF: " + ", ".join(st.get("rules") or []))
+            fs = st.get("stats") or {}  # a repair lists them itself, a tagging among its fonts
+            missing = fs.get("fonts_not_embedded") or (fs.get("fonts") or {}).get("not_embedded") or ()
+            rec.update(action="kept original", why="tagged file did not pass " + explain(st.get("rules") or [], missing))
         elif cov is None:
             rec.update(action="kept original", why="no text was found to tag")
         elif cov < min_tagged:

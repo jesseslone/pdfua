@@ -40,8 +40,8 @@ less than 90% of the text could be matched. It
 also lists shorter pieces it left out as decoration. It will not catch every mistake. If a page cannot be read at all, the document fails and no file is written.
 
 Known weak spots, worth a look when your documents have them: crowded fillable forms (check that
-each field is read next to its own label), tables with several header rows, and mathematics (a piece
-of a displayed formula can be read again in the sentence beside it).
+each field is read next to its own label), tables with several header rows, and mathematics (a sign
+of a displayed formula, such as an integral, can be read again in the sentence beside it).
 
 A page that lies sideways or upside down is turned so that it opens upright; the report names it. PDF has
 one rotation setting for screen and paper, so check how it prints if that matters.
@@ -62,6 +62,10 @@ Before tagging, the model takes a second look at each page: the picture beside t
 be read aloud and what stays silent. It can only point at items: read this one, move that one, keep
 this one silent. Plain code refuses what the document disproves, such as a "missing title" that is a
 running header. This is one more short call per page; `PDFUA_SECOND_LOOK=0` turns it off.
+A table read without any heads gets one more short call: is it a table, or a form, a list set in
+columns, or passages side by side? It is tagged as what it is.
+
+In English documents, blanks printed as rows of underscores are read as "blank", unless a form field stands on them.
 
 The model's readings are saved per page as they arrive, so an interrupted run resumes where it
 stopped, and re-tagging after a code change costs no model calls.
@@ -94,7 +98,7 @@ Docker image leave them out. Run setup again after installing new fonts.
 
 **pdfua works best on a Windows PC or a Mac**, which come with the fonts most office PDFs name. On
 Linux, Arial, Times New Roman and the like usually have to be installed first. Without
-the named fonts, those files are still tagged but do not pass veraPDF.
+them, an open look-alike is used where there is one (see [Fonts](#fonts)).
 
 Scanned pages need a font for their text layer: Arial (on Windows and macOS) or the Liberation
 fonts (on Linux, the `fonts-liberation` package; they are in the Docker image).
@@ -232,16 +236,40 @@ passes veraPDF. A file someone has changed since is left alone.
 
 ## Fonts
 
-PDF/UA requires every font to be embedded. pdfua never swaps fonts by default: it embeds the
-**real** font a PDF names (Arial, Times New Roman, Arial Narrow, ...) from the machine's own font
-folders, only when that font's license flag permits embedding, and only the characters used.
-A font that is not installed is left as it is and reported; the file is still fully tagged.
-Symbol fonts (Symbol, Wingdings, Webdings) are always left as they are, so a file that draws bullets
-or checkboxes with one that is not embedded will not pass veraPDF yet.
-`PDFUA_EMBED_FONTS=substitute` opts in to open Liberation fonts fitted to the original widths.
+PDF/UA requires every font to be inside the file. For each font a PDF names but does not carry:
 
-In Docker, `setup.sh` or `setup.ps1` gives the container your fonts ([how](#install)). You can also put
-other fonts you are licensed to use in `fonts/`. The image itself has only the open Liberation fonts.
+1. **The real font is embedded** when it is installed on the machine that does the tagging and its
+   license flag permits embedding. Only the characters used go in.
+2. **Otherwise an open look-alike is embedded** (Liberation, fitted to the original letter widths, so
+   the layout stays as it was). The report names the fonts it stands in for.
+
+Fonts already inside the PDF are never replaced. Symbol fonts (Symbol, Wingdings, Webdings) and barcode
+fonts have no look-alike, so they are left as they are.
+
+`PDFUA_EMBED_FONTS` changes this: `substitute` (the default) does both steps, `installed` only the
+first, `off` neither. In Docker, `setup.sh` or `setup.ps1` gives the container your fonts
+([how](#install)). You can also put other fonts you are licensed to use in `fonts/`.
+
+## Troubleshooting
+
+**A file fails rule 7.21.4.1 ("a font is not embedded").** Tagging it again will not help: the report
+names the missing font, so install that one and run the file again.
+- *In Docker*, "installed" means the fonts the container can see, not the ones on your computer. Run
+  `setup.sh` or `setup.ps1` again after installing a font.
+- *An `.env` made with version 0.3.2 or older* says `PDFUA_EMBED_FONTS=installed`, which turns
+  look-alikes off. Change it to `substitute`.
+- *On Linux without Docker*, install the `fonts-liberation` package to have the look-alikes. Windows
+  and macOS do not come with them, but have the fonts most office PDFs name.
+- *Wingdings and other symbol fonts* that are not in the file cannot be added yet.
+
+**The letters look slightly different from the original.** A look-alike was used; the report says for
+which font. Install the real one and run the file again.
+
+**`scan` says "kept original".** The result did not pass veraPDF, so your file was left as it was. The
+reason is on the same line.
+
+**A long document is slow.** Its pages are read one after another, because each is read with the one
+before it as context. `PDFUA_VLM_CONCURRENCY` speeds up many documents at once, not one long one.
 
 ## Code
 

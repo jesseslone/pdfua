@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,20 @@ def find_installed(base_font: str) -> tuple[Path, int] | None:
     return None
 
 
+def embed_mode() -> str:
+    """"substitute" (the default): the real font when it is installed, else an open look-alike;
+    "installed": only the real font; "off"."""
+    import os
+    return (os.environ.get("PDFUA_EMBED_FONTS") or "substitute").strip().lower()
+
+
+def has_look_alike(base_font: str) -> bool:
+    """Not for symbols, nor for barcodes, which letters in another font would turn into plain text."""
+    n = _key(base_font)
+    return not is_symbol_font(base_font) and not re.search(
+        r"barcode|code(39|93|128)|3of9|c39|c128|i2of5|ean(8|13)|upc|qrcode|datamatrix|pdf417|postnet|micr(?!o)|icon|awesome", n)
+
+
 def is_symbol_font(base_font: str) -> bool:
     """Symbol, Wingdings and the like: their codes are not letters, so embedding a copy by letter
     would swap or lose the marks on the page. They are left as they are."""
@@ -231,29 +246,39 @@ def installed_font_bytes(path: Path, face: int, unicodes: set[int]) -> bytes | N
     return out.getvalue()
 
 
-def _used_unicodes(font: Any) -> set[int]:
-    """Characters a simple font can draw: its encoding over FirstChar..LastChar (WinAnsi base)."""
-    from fontTools.agl import toUnicode
-    first = int(font.get("/FirstChar", 0) or 0)
-    last = int(font.get("/LastChar", 255) or 255)
+def _encoding(font: Any):
+    """({code: glyph name} of the encoding's Differences, the codec its other codes are read with)."""
     enc = font.get("/Encoding")
     enc = enc.get_object() if hasattr(enc, "get_object") else enc
     diffs: dict[int, str] = {}
-    if hasattr(enc, "get") and enc.get("/Differences") is not None:
+    base = enc
+    if hasattr(enc, "get"):
+        base = enc.get("/BaseEncoding")
+        arr = enc.get("/Differences")
+        arr = arr.get_object() if hasattr(arr, "get_object") else arr
         code = 0
-        for v in enc["/Differences"]:
+        for v in arr if isinstance(arr, list) else []:
             v = v.get_object() if hasattr(v, "get_object") else v
             if isinstance(v, int):
                 code = v
             else:
                 diffs[code] = str(v).lstrip("/")
                 code += 1
-    out = set()
-    for c in range(first, last + 1):
-        u = toUnicode(diffs[c]) if c in diffs else bytes([c]).decode("cp1252", errors="ignore")
-        if u:
-            out.add(ord(u[0]))
-    return out
+    return diffs, "mac_roman" if str(base) == "/MacRomanEncoding" else "cp1252"
+
+
+def _drawn_as(code: int, diffs: dict[int, str], codec: str) -> str:
+    """The character a simple font's code stands for: 222 is "\ufb01" in MacRoman and "\u00de" in WinAnsi."""
+    from fontTools.agl import toUnicode
+    return toUnicode(diffs[code]) if code in diffs else bytes([code]).decode(codec, errors="ignore")
+
+
+def _used_unicodes(font: Any) -> set[int]:
+    """Characters a simple font can draw: its encoding over FirstChar..LastChar."""
+    first = int(font.get("/FirstChar", 0) or 0)
+    last = int(font.get("/LastChar", 255) or 255)
+    how = _encoding(font)
+    return {ord(u[0]) for c in range(first, last + 1) if (u := _drawn_as(c, *how))}
 
 
 def pick_liberation(base_font: str, flags: int = 0) -> str:
@@ -308,24 +333,6 @@ def _build_fc_list_index() -> dict[str, Path]:
         return index
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return {}
-
-
-def _fc_match_font(font_name: str) -> Path | None:
-    """Use ``fc-match`` to find a font file for *font_name*."""
-    try:
-        proc = subprocess.run(
-            ["fc-match", "--format", "%{file}", font_name],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            p = Path(proc.stdout.strip())
-            if p.exists():
-                return p
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -488,19 +495,7 @@ def fit_font_to_widths(font_dict: Any, font_bytes: bytes) -> bytes | None:
     upem = tt["head"].unitsPerEm
     cmap = tt.getBestCmap() or {}
     glyf, hmtx = tt["glyf"], tt["hmtx"]
-    enc = font_dict.get("/Encoding")
-    enc = enc.get_object() if hasattr(enc, "get_object") else enc
-    diffs: dict[int, str] = {}
-    if hasattr(enc, "get") and enc.get("/Differences") is not None:
-        code = 0
-        for v in enc["/Differences"]:
-            v = v.get_object() if hasattr(v, "get_object") else v
-            if isinstance(v, int):
-                code = v
-            else:
-                diffs[code] = str(v).lstrip("/")
-                code += 1
-    from fontTools.agl import toUnicode
+    how = _encoding(font_dict)
     done: set[str] = set()
     changed = 0
     for i, w in enumerate(widths):
@@ -511,7 +506,7 @@ def fit_font_to_widths(font_dict: Any, font_bytes: bytes) -> bytes | None:
             continue
         if target <= 0:
             continue
-        uni = toUnicode(diffs[code]) if code in diffs else bytes([code]).decode("cp1252", errors="ignore")
+        uni = _drawn_as(code, *how)
         gname = cmap.get(ord(uni[0])) if uni else None
         if not gname or gname in done or gname not in hmtx.metrics:
             continue
@@ -569,27 +564,7 @@ def _update_widths_from_font(font_dict: Any, font_path: Path) -> None:
     cmap = tt.getBestCmap()
     hmtx = tt["hmtx"]
 
-    # Build char_code → glyph_name mapping from PDF encoding + font CMap
-    # PDF /Encoding can override the default encoding with /Differences array
-    encoding = font_dict.get("/Encoding")
-    enc_obj = encoding.get_object() if hasattr(encoding, "get_object") else encoding
-
-    # Build differences map: char_code → glyph_name
-    differences: dict[int, str] = {}
-    if isinstance(enc_obj, dict):
-        diff_arr = enc_obj.get("/Differences")
-        if diff_arr:
-            d = diff_arr.get_object() if hasattr(diff_arr, "get_object") else diff_arr
-            if isinstance(d, list):
-                code = 0
-                for item in d:
-                    val = item.get_object() if hasattr(item, "get_object") else item
-                    if isinstance(val, int):
-                        code = val
-                    elif isinstance(val, str):
-                        gname = str(val).lstrip("/")
-                        differences[code] = gname
-                        code += 1
+    differences, codec = _encoding(font_dict)
 
     # Keep original widths as fallback
     existing_widths = font_dict.get("/Widths")
@@ -617,7 +592,8 @@ def _update_widths_from_font(font_dict: Any, font_path: Path) -> None:
 
         # Try font CMap (Unicode mapping)
         if not glyph_name or glyph_name not in hmtx.metrics:
-            cn = cmap.get(char_code) if cmap else None
+            u = _drawn_as(char_code, {}, codec)
+            cn = cmap.get(ord(u[0])) if cmap and u else None
             if cn and cn in hmtx.metrics:
                 glyph_name = cn
 
@@ -817,17 +793,13 @@ def _fix_type0_cid_font(
     normalized = _normalize_font_name(clean_name)
     liberation_basename = FONT_MAP.get(normalized)
 
-    import os
-
     real = find_installed(clean_name)
     if real is not None and real[0].suffix.lower() == ".ttf":
         font_path = real[0]
-    elif (os.environ.get("PDFUA_EMBED_FONTS") or "installed").lower() != "substitute":
-        font_path = None  # another font is used only when asked for, as with simple fonts
-    elif liberation_basename is None:
-        font_path = _fc_match_font(clean_name)
-    else:
-        font_path = resolve_font_path(liberation_basename)
+    elif embed_mode() != "substitute" or not has_look_alike(clean_name):
+        font_path = None
+    else:  # only an open font, never whatever the system offers
+        font_path = resolve_font_path(liberation_basename or pick_liberation(clean_name))
 
     if font_path is None:
         log.warning("No substitute for Type0 CID font %r", base_font)
@@ -1082,8 +1054,7 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
             fd0 = font.get("/FontDescriptor")
             fd0 = fd0.get_object() if hasattr(fd0, "get_object") else fd0
             flags = int(fd0.get("/Flags", 0)) if hasattr(fd0, "get") else 0
-            import os as _os
-            mode = (_os.environ.get("PDFUA_EMBED_FONTS") or "installed").lower()
+            mode = embed_mode()
             font_bytes = None
             font_path = Path("installed.ttf")
             if is_symbol_font(base_font):
@@ -1107,13 +1078,12 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
                                            "source": f"{hit[0].name}#{hit[1]}"})
             if font_bytes is None and mode != "substitute":
                 detail_log.append({"base_font": base_font, "action": "left-unembedded",
-                                   "reason": "not installed (mount host fonts, or PDFUA_EMBED_FONTS=substitute)"})
+                                   "reason": "not installed"})
                 failed += 1
                 continue
             if font_bytes is None:
-                # opt-in: an open Liberation substitute (never a system font via fc-match)
-                nb = _normalize_font_name(base_font)
-                if any(k in nb for k in ("symbol", "dingbat", "wingding", "webding")) or (flags & 4 and not flags & 32):
+                # an open Liberation look-alike (never a system font via fc-match)
+                if not has_look_alike(base_font) or (flags & 4 and not flags & 32):
                     detail_log.append({"base_font": base_font, "action": "skipped", "reason": "symbolic font, no open substitute"})
                     failed += 1
                     continue
@@ -1190,6 +1160,20 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
         "fonts_failed": failed,
         "details": detail_log,
     }
+
+
+def look_alikes(stats: dict[str, Any]) -> list[str]:
+    """Names of the fonts an open look-alike stands in for."""
+    return sorted({str(d.get("base_font")).lstrip("/") for d in stats.get("details") or []
+                   if str(d.get("substitute", "")).startswith("Liberation")})
+
+
+def not_embedded(stats: dict[str, Any]) -> list[str]:
+    """Names of the fonts `embed_fonts` had to leave out of the file."""
+    log = stats.get("details") or []
+    done = {d.get("base_font") for d in log if d.get("action") in ("embedded", "embedded-installed", "type0_embedded_with_cidtogidmap")}
+    return sorted({str(d.get("base_font")).lstrip("/") for d in log
+                   if d.get("action") in ("left-unembedded", "skipped") and d.get("base_font") not in done})
 
 
 def embed_fonts(

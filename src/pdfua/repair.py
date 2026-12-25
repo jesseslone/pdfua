@@ -296,6 +296,19 @@ def fix_toc(pdf, rm):
     return n
 
 
+def empty_headings(pdf, root, rm, texts):
+    """A heading with no words (a blank line in a heading style) is announced as a heading that says
+    nothing: it stays in the tree, but no longer as a heading."""
+    pidx = {p.objgen: i for i, p in enumerate(pdf.pages)}
+    n = 0
+    for e, _ in _walk(root):
+        if re.fullmatch(r"H[1-6]?", _std(e, rm)) and not any(_says(k) or _std(k, rm) in ("Figure", "Formula") for k, _ in _walk(e)) \
+                and not _says(e) and not any(texts[pidx[g]].get(m, "").strip() for g, m in _mcids(e) if g in pidx):
+            e.S = Name.NonStruct
+            n += 1
+    return n
+
+
 def fix_heading_steps(root, rm):
     """A heading may not skip a level going down (7.4.2): H1, H4 becomes H1, H2, as the tagger does."""
     last = n = 0
@@ -540,7 +553,7 @@ def _figure_alt(page_png, box, page_box, dpi):
 def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
     src, out = Path(src), Path(out)
     from . import pdfpage, readback
-    from .fonts import embed_fonts
+    from .fonts import embed_fonts, look_alikes, not_embedded
     from .tag import annot_labels, better_labels, redraw_dingbat_checks, complete_tounicode, complete_tounicode_cid, fix_font_dicts, \
         fix_filespecs, fix_hidden_ocr_fonts
 
@@ -559,6 +572,8 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
     tmp = out.with_suffix(".fonts.pdf")
     fst = embed_fonts(src, tmp)  # copies when every font is embedded
     stats["fonts_embedded"] = fst.get("fonts_substituted", 0)
+    stats["fonts_not_embedded"] = not_embedded(fst)
+    stats["font_look_alikes"] = look_alikes(fst)
 
     with pikepdf.open(tmp) as pdf:
         root = pdf.Root.StructTreeRoot
@@ -568,6 +583,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
 
         stats["lost_text_reattached"] = reattach_lost_text(pdf, readback.page_mcid_text(tmp))
         stats["toc_elements_moved"] = fix_toc(pdf, rm)
+        stats["empty_headings_removed"] = empty_headings(pdf, root, rm, readback.page_mcid_text(tmp))
         stats["heading_levels_fixed"] = fix_heading_steps(root, rm)
         stats["row_contents_fixed"] = fix_rows(root, rm)
 
@@ -597,6 +613,14 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
         if labels:
             stats["links_tagged"], stats["fields_tagged"], stats["fields_named"] = \
                 place_annotations(pdf, _content_census(tmp)[2], labels)
+
+        # the Tab key follows the tags on pages with annotations (7.18.3)
+        n = 0
+        for pg in pdf.pages:
+            if pg.obj.get("/Annots") and pg.obj.get("/Tabs") != Name.S:
+                pg.obj.Tabs = Name.S
+                n += 1
+        stats["tab_order_set"] = n
 
         # formulas and figures without a text alternative
         formulas = [e for e, _ in _walk(root) if _std(e, rm) == "Formula"

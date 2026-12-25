@@ -12,7 +12,7 @@ pdfua uses open-source components only. Licenses of what it installs or calls:
 | Pillow | page images for the model | MIT-CMU (HPND) |
 | veraPDF (optional; in the Docker image) | PDF/UA validation | GPL-3.0-or-later or MPL-2.0 |
 | OpenJDK (Docker image, for veraPDF) | Java runtime | GPL-2.0 with Classpath Exception |
-| Liberation fonts (Docker image) | invisible text layer on scans; opt-in substitution | SIL OFL 1.1 |
+| Liberation fonts (Docker image) | invisible text layer on scans; look-alikes for fonts that are not installed | SIL OFL 1.1 |
 | poppler `pdftotext` (optional, `struct_extract.py` only) | layout text | GPL-2.0-or-later |
 
 pdfua's own code is MIT. The Python dependencies are permissive or weak-copyleft (MPL-2.0,
@@ -24,7 +24,7 @@ Docker image, it contains veraPDF and OpenJDK: include their notices, or build t
 
 No fonts are distributed with pdfua except the Liberation fonts in the Docker image. Fonts
 embedded into your PDFs come from your own machine, and each is embedded only when its own
-license flag (OS/2 `fsType`) permits embedding.
+license flag (OS/2 `fsType`) permits embedding. Otherwise an open Liberation font is embedded.
 
 ## The model
 

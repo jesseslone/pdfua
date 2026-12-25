@@ -24,6 +24,7 @@ import re
 import unicodedata
 import sys
 import threading
+from collections import Counter
 from pathlib import Path
 
 from . import pdfpage
@@ -33,7 +34,7 @@ from .pdfpage import Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import headings, post
+from . import blanks, headings, post, strayspace, tables
 
 FONT = next((p for p in [Path.home() / "Library/Fonts/LiberationSans-Regular.ttf",
                          Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -78,6 +79,7 @@ def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True, proofed: bo
     footnotes(pages)
     post.label_then_title(pages)  # after footnotes: a footnote between label and title is a Note by now
     _told.proofread = proofread.apply(pdf, runs, pages) if proofed else []
+    _told.tables_seen = tables.apply(pdf, runs, pages) if proofed else []
     _told.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
     if reviewed:
         _told.headings_changed += post.missing_outline(pages)
@@ -786,6 +788,73 @@ def _broken_addresses(words, ws, known, least=12):
     return tails
 
 
+def _twins_in_place(words, ws, seq, owner, boxes, run=4) -> dict:
+    """{word: token} for elements that are much alike (titles that differ in a word: half of the shorter
+    one is runs of the other's words), by where they stand. A page may store them in any order, and
+    matching by order alone then gives one the words of another. Left to the order when the boxes have
+    drifted: when the words in an element's place are more like another one's."""
+    import difflib
+    mine, holds = {}, {}
+    for j, i in enumerate(owner):
+        if i in boxes:
+            mine.setdefault(i, []).append(j)
+    for i, js in mine.items():
+        for n in range(len(js) - run + 1):
+            holds.setdefault(tuple(seq[j] for j in js[n:n + run]), set()).add(i)
+    group = {i: i for i in mine}
+
+    def head(i):
+        while group[i] != i:
+            i = group[i]
+        return i
+    shared = Counter()
+    for who in holds.values():
+        shared.update((a, b) for a in who for b in who if a < b)
+    for (a, b), n in shared.items():
+        if n + run - 1 >= 0.5 * min(len(mine[a]), len(mine[b])):
+            group[head(b)] = head(a)
+    groups = {}
+    for i in mine:
+        groups.setdefault(head(i), []).append(i)
+    out = {}
+    for like in groups.values():
+        if len(like) < 2:
+            continue
+        there = {i: [] for i in like}
+        for k, w in enumerate(words):
+            if ws[k] == "\x00":
+                continue
+            cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+            far, i = min((max(b[0] - cx, cx - b[2], 0) + max(b[1] - cy, cy - b[3], 0), i) for i in like for b in [boxes[i]])
+            if far == 0:
+                # boxes are drawn wide and may overlap: the one whose middle is nearer, by its height
+                i = min((abs(cy - (b[1] + b[3]) / 2) / (b[3] - b[1]), i) for i in like for b in [boxes[i]]
+                        if b[0] <= cx <= b[2] and b[1] <= cy <= b[3])[1]
+                there[i].append(k)
+        said = {i: Counter(seq[j] for j in mine[i]) for i in like}
+        got, drifted = {}, False
+        for i in like:
+            seen = Counter(ws[k] for k in there[i])
+            hit = {o: (seen & said[o]).total() for o in like}
+            if any(hit[o] > hit[i] and hit[o] / said[o].total() > hit[i] / said[i].total() for o in like):
+                drifted = True
+                break
+            if hit[i] < 0.8 * len(mine[i]):
+                continue
+            ks, js = there[i], mine[i]
+            for _ in range(4):
+                blocks = [b for b in difflib.SequenceMatcher(None, [ws[k] for k in ks], [seq[j] for j in js], autojunk=False)
+                          .get_matching_blocks() if b.size]
+                if not blocks:
+                    break
+                pairs = {ks[b.a + n]: js[b.b + n] for b in blocks for n in range(b.size)}
+                got.update(pairs)
+                ks, js = [k for k in ks if k not in pairs], [j for j in js if j not in set(pairs.values())]
+        if not drifted:
+            out.update(got)
+    return out
+
+
 def leader_dots(page, least=5) -> list:
     """The boxes of leader dots: five or more dots in a row, evenly spaced. They lead the eye from an
     entry to its page number and are never read."""
@@ -961,6 +1030,19 @@ class Assigner:
             self.matched += got
             if not got:
                 break
+        # what went to a like title by its place in the order goes to the one it stands in
+        titles = {i: b for i, b in boxes.items() if re.fullmatch(r"H[1-6]?|Title|Caption", str(els[i].get("role")))}
+        place = {k: j for k, j in _twins_in_place(words, ws, seq, owner, titles).items()
+                 if lab[k] in titles and lab[k] != owner[j]}
+        swaps = Counter(i for k, j in place.items() for i in (lab[k], owner[j]))
+        place = {k: j for k, j in place.items() if max(swaps[lab[k]], swaps[owner[j]]) >= 4}  # a word or two proves nothing
+        for k, j in place.items():
+            if used[j]:  # the two trade places: they are the same word
+                o = next(o for o in range(len(words)) if tok[o] == j)
+                lab[o], tok[o] = lab[k], tok[k]
+            elif tok[k] is not None:
+                used[tok[k]] = False
+            lab[k], tok[k], used[j] = owner[j], j, True
         for k, j in caps.items():
             if lab[j] is not None:
                 lab[k], tok[k] = lab[j], tok[j] - 0.5
@@ -2713,6 +2795,61 @@ def _formula_alts(path):
 CONT_NOTE = re.compile(r"\W*(cont(inue)?['’]?d|continued|continues)\b", re.I)  # "(cont'd next page)", "Continued"
 
 
+def formula_places(els, mcids, page):
+    """Give each piece near a displayed formula to the passage it is printed in. Letters and signs
+    look alike everywhere, so matching by text hands parts of a formula to the sentence beside it
+    (read twice: the formula has its own description) and parts of a sentence to the formula (never
+    read). The reading says where each stands; that is used only on pages where its places are right
+    for the running text, and running text itself is never moved. Returns how many were moved."""
+    boxes = {i: r for i, e in enumerate(els) if str(e.get("role")) in ("Formula", "P", "LI") and not e.get("_own")
+             and (r := rect_of(e, page)) is not None}
+    maths = [i for i in boxes if els[i].get("role") == "Formula"]
+    if not maths:
+        return 0
+    # running text: long pieces in a text font
+    prose = [m for m in mcids if m[0] in boxes and len(m) > 7 and els[m[0]]["role"] != "Formula" and not m[6] and m[7] >= 12]
+    # the places read drift down a page, by up to some lines: running text shows by how much
+    shifts = []
+    for i, r in boxes.items():
+        ys = [m[3] for m in prose if m[0] == i]
+        if ys and abs((top := min(ys) - 8 - r.y0) - (end := max(ys) + 7 - r.y1)) <= 12:
+            shifts.append(((r.y0 + r.y1) / 2, (top + end) / 2))
+    if len(shifts) < 2:
+        return 0
+    shifts.sort()
+
+    def true(y):
+        for (a, da), (b, db) in zip(shifts, shifts[1:]):
+            if y <= b:
+                return y + (da if y <= a or b == a else da + (db - da) * (y - a) / (b - a))
+        return y + shifts[-1][1]
+    boxes = {i: Rect(r.x0, true(r.y0), r.x1, true(r.y1)) for i, r in boxes.items()}
+    off = lambda i, x, y: max(boxes[i].y0 - y, y - boxes[i].y1, 0)
+    beside = lambda i, x: boxes[i].x0 - 15 <= x <= boxes[i].x1 + 15
+    if sum(off(m[0], m[2], m[3]) <= 4 for m in prose) < 0.9 * len(prose):
+        return 0
+    moved = 0
+    for k, m in enumerate(mcids):
+        i, x, y = m[0], m[2], m[3]
+        if i not in boxes or len(m) < 8 or m[1] in els[i].get("_lbl", ()):
+            continue
+        here = off(i, x, y)
+        if here == 0 and beside(i, x):
+            continue
+        if els[i]["role"] == "Formula":  # part of a sentence, or of another formula?
+            to = [j for j in boxes if j != i and off(j, x, y) == 0 and beside(j, x)] if here > 3 else []
+        else:
+            if not m[6] and m[7] >= 12:
+                continue
+            to = [j for j in maths if (d := off(j, x, y)) < here and (d == 0 or d < 8 and m[7] <= 3)
+                  and (beside(j, x) or beside(i, x))]
+        if to:
+            best = min(to, key=lambda j: (off(j, x, y), abs((boxes[j].y0 + boxes[j].y1) / 2 - y)))
+            mcids[k] = (best, *m[1:])
+            moved += 1
+    return moved
+
+
 def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=None):
     root = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot))
     doc_el = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, P=root, K=Array()))
@@ -2730,9 +2867,11 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
     page_math = {pno: {m: (r[4], r[5], r[6] if len(r) >= 7 else False) for _, m, *r in mc if len(r) >= 6}
                  for pno, mc in enumerate(per_page_mcids)}
     stats_formulas = _told.formulas = [0]
+    stats_places = _told.formula_places = [0]
     stats_tables_merged = _told.tables_merged = [0]
     open_table = None  # [page, Table element, columns] of a table that ended its page
     page_headings, recent_headings = set(), []
+    really = {}  # Table element -> what it is instead of a table
     last_table = {}  # page -> (page, Table element, columns, its header row text) of its last table
     last_h = 0
     heading_at = {}  # heading element -> (text, page index, where its first line sits)
@@ -2744,6 +2883,8 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
     last_p = None  # (page, P element, text) of the last paragraph, for one cut by a page break
     for pno, (els, pg) in enumerate(zip(pages, pdf.pages)):
         mcids = per_page_mcids[pno]
+        if fpages:
+            stats_places[0] += formula_places(els, mcids, fpages[pno])
         by_el = {}
         for idx, m, *xy in mcids:
             by_el.setdefault(idx, []).append((m, *xy))
@@ -2804,6 +2945,10 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
                             and not _printed_above(e, els)):
                         into = prev_t[1]
                     t_el, t_nc = build_table(e, [m for m in mcids if m[0] == i], home, elem, pg, pmap, into)
+                    if into is not None:
+                        really.pop(into.objgen, None)  # it goes on over a page: a table after all
+                    elif e.get("_really"):
+                        really[t_el.objgen] = (t_el, e["_really"])
                     open_table = [pno, t_el, t_nc]
                     last_table[pno] = (pno, t_el, t_nc, head_e if into is None else prev_t[3])
                     seen_table_on_page = True
@@ -2944,6 +3089,8 @@ def build_tree(pdf, pages, per_page_mcids, title, lang, annot_text=None, fpages=
         nums.append(ptree[-1])
     mcid_xy = {pno: {m[1]: (m[2], m[3]) for m in mc} for pno, mc in enumerate(per_page_mcids)}
     next_key = tag_annotations(pdf, doc_el, page_targets, annot_text or {}, len(parent_tree), nums, mcid_xy, ptree, fpages)
+    for t_el, what in really.values():  # last, when every word and field has its cell
+        tables.relabel(pdf, t_el, what)
     root.ParentTree = pdf.make_indirect(Dictionary(Nums=nums))
     root.ParentTreeNextKey = next_key
     pdf.Root.StructTreeRoot = root
@@ -3056,6 +3203,8 @@ def _fix_widths(font):
     w = [float(x) for x in font.Widths]
     diffs = {}
     enc = font.get("/Encoding")
+    base = enc.get("/BaseEncoding") if isinstance(enc, pikepdf.Dictionary) else enc
+    codec = "mac_roman" if base == Name.MacRomanEncoding else "cp1252"
     if isinstance(enc, pikepdf.Dictionary) and isinstance(enc.get("/Differences"), Array):
         from fontTools.agl import toUnicode
         code = 0
@@ -3070,7 +3219,7 @@ def _fix_widths(font):
     for i in range(len(w)):
         code = first + i
         try:  # the font's own remapping first, then the standard meaning of the code
-            uni = diffs[code] if code in diffs else ord(bytes([code]).decode("cp1252"))
+            uni = diffs[code] if code in diffs else ord(bytes([code]).decode(codec))
         except Exception:
             continue
         g = cmap.get(uni)
@@ -3608,11 +3757,12 @@ def _run_open(a, opened):
     with pikepdf.open(src) as raw:  # qpdf rebuilds a broken xref that MuPDF refuses
         unwrapped = unwrap_text_forms(raw)
         turned = turn_upright(raw, src)
+        strays = sum(strayspace.drop(raw, pg) for pg in raw.pages)
         raw.save(rep)
     rdoc = pdfpage.open_pdf(rep)
     opened.append(rdoc)
     pages = load_pages(src, Path(a.runs), len(rdoc))
-    headings_changed, proofed = _told.headings_changed, _told.proofread
+    headings_changed, proofed, tables_seen = _told.headings_changed, _told.proofread, _told.tables_seen
     definition_lists(pages, rdoc)
     replaced = []
     tmp = Path(a.out).with_suffix(".~stage1.pdf")
@@ -3624,7 +3774,7 @@ def _run_open(a, opened):
         wdoc.save(tmp, compress_streams=True)
     rdoc.close()
     # PDF/UA 7.21.4.1: embed substitutes for unembedded fonts (old pipeline's fonts.py)
-    from .fonts import embed_fonts
+    from .fonts import embed_fonts, look_alikes, not_embedded
     tmp2 = tmp.with_suffix(".fonts.pdf")
     fstats = embed_fonts(tmp, tmp2)
     tmp2.replace(tmp)
@@ -3640,7 +3790,8 @@ def _run_open(a, opened):
         for k, x in enumerate(an if isinstance(an, Array) else []):
             if isinstance(x, pikepdf.Dictionary) and not x.is_indirect:
                 an[k] = pdf.make_indirect(x)
-    stats = {"text_tagged": 0, "text_artifact": 0, "text_orphan": 0, "xobj_artifact": 0, "graphics_unwrapped": unwrapped}
+    stats = {"text_tagged": 0, "text_artifact": 0, "text_orphan": 0, "xobj_artifact": 0, "graphics_unwrapped": unwrapped,
+             "stray_spaces_dropped": strays}
     per_page = []
     pages_empty = []  # pages that show something but give a screen reader nothing
     for pno, pg in enumerate(pdf.pages):
@@ -3678,6 +3829,7 @@ def _run_open(a, opened):
     stats["lang"] = lang
     stats["headings_changed"] = headings_changed
     stats["proofread"] = proofed
+    stats["tables_seen"] = tables_seen
     labels = annot_labels(pdf, fdoc_pages_rects)
     better_labels(pdf, fdoc_pages_rects, labels)
     name_fields(pdf, labels)
@@ -3691,17 +3843,25 @@ def _run_open(a, opened):
     stats["glyphs_inferred"] = {f"{b}:{c}": t for (b, c), t in hints.items()}
     fix_font_dicts(pdf)
     stats["hidden_ocr_fonts_fixed"] = fix_hidden_ocr_fonts(pdf)
+    stats["blanks_said"] = 0  # (after the fonts: their tables tell which code is an underscore)
+    for pno, pg in enumerate(pdf.pages):
+        if per_page[pno] and blanks.LEAST * "_" in re.sub(r"\s", "", fdoc_pages_rects[pno].text()):
+            fields = [Rect(min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])) * fdoc_pages_rects[pno].matrix
+                      for x in pg.obj.get("/Annots") or [] if isinstance(x, pikepdf.Dictionary) and x.get("/Subtype") == "/Widget"
+                      and len(x.get("/Rect", [])) == 4 for r in [[float(v) for v in x.Rect]]]
+            stats["blanks_said"] += blanks.say(pdf, pg, lang, per_page[pno], fields)
     stats["attachment_names_added"] = fix_filespecs(pdf)
     # PDF/UA-1 (6.1) wants a PDF 1.x header: a PDF 2.0 input is written as 1.7
     pdf.save(a.out, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate,
              force_version="1.7" if str(pdf.pdf_version) >= "2" else None)
     stats["tables_merged"] = getattr(_told, "tables_merged", [0])[0]
+    stats["formula_pieces_placed"] = _told.formula_places[0]
     if getattr(_told, "formulas", [0])[0]:
         _formula_alts(a.out)
         stats["inline_formulas"] = _told.formulas[0]
     stats["empty_headings_dropped"] = drop_empty_headings(a.out)
     stats["words_not_heard"] = words_not_heard(a.out, pages)
-    return {"out": a.out, "scan_pages_given_text": added, "ocr_layers_replaced": replaced, "pages_overlaid": sorted(overlaid), "pixel_text_given": partial, "fonts": {k: v for k, v in fstats.items() if isinstance(v, (int, bool))}, **stats}
+    return {"out": a.out, "scan_pages_given_text": added, "ocr_layers_replaced": replaced, "pages_overlaid": sorted(overlaid), "pixel_text_given": partial, "fonts": {**{k: v for k, v in fstats.items() if isinstance(v, (int, bool))}, "not_embedded": not_embedded(fstats), "look_alikes": look_alikes(fstats)}, **stats}
 
 
 if __name__ == "__main__":

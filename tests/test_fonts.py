@@ -278,7 +278,7 @@ class TestEmbedFonts(unittest.TestCase):
             if target is None:
                 self.skipTest("Liberation Sans not installed on this system")
 
-            with patch.dict("os.environ", {"PDFUA_EMBED_FONTS": "substitute"}):
+            with patch.dict("os.environ", {"PDFUA_EMBED_FONTS": ""}):  # the default
                 result = embed_fonts(src, dst)
             self.assertTrue(dst.exists())
             self.assertGreater(result["fonts_substituted"], 0)

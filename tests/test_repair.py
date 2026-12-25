@@ -13,7 +13,7 @@ def _tagged(path):
     font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
     texts = ["Contents", "Article 1 Pay", "The program is run by the School", " of Labor", "Home telephone"]
     body = " ".join(f"/P <</MCID {i}>> BDC BT /F1 12 Tf 72 {700 - 40 * i} Td ({t}) Tj ET EMC" for i, t in enumerate(texts))
-    pdf.pages.append(pikepdf.Page(Dictionary(Type=Name.Page, MediaBox=[0, 0, 612, 792], StructParents=0, Tabs=Name.S,
+    pdf.pages.append(pikepdf.Page(Dictionary(Type=Name.Page, MediaBox=[0, 0, 612, 792], StructParents=0,
                                              Resources=Dictionary(Font=Dictionary(F1=font)), Contents=pdf.make_stream(body.encode()))))
     pg = pdf.pages[0].obj
 
@@ -46,6 +46,7 @@ def test_repair_reaches_links_fields_and_lost_text(tmp_path):
     r = repair(tmp_path / "in.pdf", tmp_path / "out.pdf", lang="en", vlm=False)
     assert (r["links_tagged"], r["fields_tagged"], r["fields_named"], r["lost_text_reattached"], r["toc_elements_moved"]) == (1, 1, 1, 1, 1)
     with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert pdf.pages[0].obj.Tabs == Name.S
         root = pdf.Root.StructTreeRoot
         chain = {str(e.S): [str(p.S) for p in par if "/S" in p] for e, par in _walk(root) if "/S" in e}
         assert chain["/Link"][-1] == "/Reference" and chain["/H1"] == ["/Document"] and "/Form" in chain
@@ -80,3 +81,20 @@ def test_a_field_name_a_person_wrote_is_kept():
     assert not tag.field_name(f, "Other text") and str(f.TU) == "Employee number"
     f = Dictionary(T=String("Check Box3"))
     assert tag.field_name(f, " / ") and str(f.TU) == "Form field"
+
+
+def test_a_heading_that_says_nothing_is_no_heading(tmp_path):
+    _tagged(tmp_path / "in.pdf")
+    with pikepdf.open(tmp_path / "in.pdf", allow_overwriting_input=True) as pdf:
+        doc = pdf.Root.StructTreeRoot.K
+        for alt in (None, "The seal"):  # one empty, one that has words of its own
+            e = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.H2, P=doc, K=Array([])))
+            if alt:
+                e.Alt = String(alt)
+            doc.K.append(e)
+        pdf.save()
+    r = repair(tmp_path / "in.pdf", tmp_path / "out.pdf", lang="en", vlm=False)
+    assert r["empty_headings_removed"] == 1
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        roles = [str(e.S) for e, _ in _walk(pdf.Root.StructTreeRoot) if "/S" in e]
+    assert roles.count("/H2") == 1 and roles.count("/NonStruct") == 1
