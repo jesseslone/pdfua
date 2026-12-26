@@ -73,6 +73,8 @@ SPACE = b"/CIDInit /ProcSet findresource begin\nbegincmap\n1 beginbfchar\n<0003>
 @pytest.mark.parametrize("code, table, whole", [
     (None, None, True),       # spaces in an ordinary font
     ("00030003", SPACE, True),  # and in a composite one
+    ("00030003", SPACE.replace(b"\n", b" "), True),  # its table written on one line
+    ("00030003", b"begincmap 1 beginbfrange <0002> <0004> [<0041> <0020> <0042>] endbfrange endcmap", True),  # or as a list
     ("0024", SPACE, False),   # a letter the font does not explain is text nobody could read
     ("0024", None, False)])
 def test_empty_lines_are_not_text_left_out(tmp_path, monkeypatch, code, table, whole):

@@ -21,6 +21,16 @@ def _plain(gs) -> bool:
         str(gs.get("/BM", "/Normal")) in ("/Normal", "/Compatible") and str(gs.get("/SMask", "/None")) == "/None"
 
 
+def _only_faint(gs) -> bool:
+    """Less than opaque, and nothing else."""
+    return _plain(Dictionary({k: v for k, v in gs.items() if k not in ("/ca", "/CA")}))
+
+
+# what a graphic of text alone may hold: letters do not lie over each other, so they can be faint one by one
+TEXT_ONLY = SHOW | {"BT", "ET", "Tf", "Td", "TD", "Tm", "T*", "Tc", "Tw", "Tz", "TL", "Ts", "Tr", "gs", "q", "Q", "cm", "BMC", "BDC", "EMC",
+                    "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"}
+
+
 def _ops(x):
     return [(list(i.operands), i.operator) if not isinstance(i, pikepdf.ContentStreamInlineImage) else i
             for i in pikepdf.parse_content_stream(x)]
@@ -36,9 +46,9 @@ def _has_text(x, depth=0) -> bool:
                for y in (x.get("/Resources", {}).get("/XObject") or {}).values())
 
 
-def _unwrapped(x, res, tag):
+def _unwrapped(x, res, tag, faint=False):
     """The operators that draw form x, with its resources added to res under new names; None when it
-    has to stay as it is."""
+    has to stay as it is. faint: the graphic as a whole is drawn less than opaque."""
     ops = _ops(x)
     own = x.get("/Resources")
     if any(not isinstance(i, tuple) for i in ops):
@@ -52,6 +62,8 @@ def _unwrapped(x, res, tag):
         states = (own or {}).get("/ExtGState") or {}
         if any(not _plain(g) for g in states.values()):
             return None  # what is inside is blended as a group
+        if faint and any(str(op) not in TEXT_ONLY for _, op in ops):
+            return None
     names = {}
     if own is not None:
         for cat in {c for c, _ in USES.values()}:
@@ -62,6 +74,8 @@ def _unwrapped(x, res, tag):
                 while new in res[cat]:
                     new += "x"
                 names[cat, k] = new
+                if faint and cat == "/ExtGState":  # "opaque" was meant within the graphic
+                    v = Dictionary({a: b for a, b in v.items() if a not in ("/ca", "/CA", "/BM", "/SMask")})
                 res[cat][new] = v
     out = [([], Operator("q"))]
     if "/Matrix" in x:
@@ -91,25 +105,25 @@ def unwrap_text_forms(pdf) -> int:
                 break
             shared = pg.resources
             res = Dictionary({k: Dictionary(dict(v.items())) if isinstance(v, Dictionary) else v for k, v in shared.items()})
-            out, stack, plain, done = [], [], True, 0
+            out, stack, plain, faint, done = [], [], True, True, 0  # faint: at most less than opaque
             for i in pikepdf.parse_content_stream(pg):
                 if isinstance(i, pikepdf.ContentStreamInlineImage):
                     out.append(i)
                     continue
                 operands, op, o = list(i.operands), i.operator, str(i.operator)
                 if o == "q":
-                    stack.append(plain)
+                    stack.append((plain, faint))
                 elif o == "Q" and stack:
-                    plain = stack.pop()
+                    plain, faint = stack.pop()
                 elif o == "gs":
                     gs = (res.get("/ExtGState") or {}).get(str(operands[0]))
-                    plain = plain and (gs is None or _plain(gs))
+                    plain, faint = plain and (gs is None or _plain(gs)), faint and (gs is None or _only_faint(gs))
                 if o == "Do" and str(operands[0]) in wanted:
                     x = forms[str(operands[0])]
-                    if plain or x.get("/Group") is None:
+                    if plain or faint or x.get("/Group") is None:
                         trial = Dictionary({k: Dictionary(dict(v.items())) if isinstance(v, Dictionary) else v for k, v in res.items()})
                         try:
-                            new = _unwrapped(x, trial, f"U{level}n{done}")
+                            new = _unwrapped(x, trial, f"U{level}n{done}", not plain and x.get("/Group") is not None)
                         except Exception:  # noqa: BLE001
                             new = None
                         if new:

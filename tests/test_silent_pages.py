@@ -81,3 +81,12 @@ def test_a_statement_repeating_a_paragraph_is_read_when_it_is_alone(book):
     again = BODY[0].upper()
     problems, said = book(again, False, _other(again, [90, 355, 950, 375]))
     assert problems == [] and again in said
+
+
+def test_short_labels_that_add_up_are_read(book):
+    """Labels under pictures of old covers, each too short to matter alone."""
+    labels = [f"{m} 20{y} Issue" for m, y in (("July", 18), ("October", 17), ("April", 19), ("March", 21), ("June", 22), ("May", 23))]
+    para = {"role": "P", "bbox": [90, 355, 950, 375], "text": CLAIM}
+    row = ") Tj ET ".join([CLAIM] + [f"BT /F1 9 Tf 60 {400 - 40 * i} Td ({t}" for i, t in enumerate(labels)])
+    problems, said = book(row, False, para, *[_other(t, [90, 480 + 50 * i, 300, 502 + 50 * i]) for i, t in enumerate(labels)])
+    assert problems == [] and all(t in said for t in labels)

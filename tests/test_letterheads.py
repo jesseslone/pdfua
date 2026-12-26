@@ -52,3 +52,11 @@ def test_the_words_in_the_picture_are_said_with_it(letter, order):
 def test_without_a_picture_the_words_are_reported(letter):
     problems, _ = letter(_head(WHO), _head(PRINTED), P)
     assert any("pat rivers" in p for p in problems)
+
+
+def test_names_on_both_sides_of_the_picture_are_said_with_it(letter):
+    """A second block of names, read after a line that the page prints as text, belongs to the picture too."""
+    other = "Sam Woods\nAssistant Director\n555 0142"
+    problems, said = letter(_head(WHO), SEAL, _head(PRINTED), _head(other), P)
+    assert problems == []
+    assert any("Pat Rivers Director" in s and "Sam Woods Assistant Director 555 0142" in s for s in said)

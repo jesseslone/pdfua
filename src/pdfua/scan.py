@@ -10,7 +10,8 @@ backup is never overwritten), then the new file is swapped in with one atomic re
 interrupted run never leaves a half-written PDF.
 
 Progress is kept in BACKUP_DIR/.pdfua-scan.json (one entry per file, with its fingerprint), so a
-second run skips files already done and resumes after a crash; a file edited since it was remediated
+second run skips files already done and resumes after a crash (after an update it first looks at them
+once more for words nobody reads); a file edited since it was remediated
 is picked up again. Nothing but the PDFs themselves changes in DIR, which may be a public web folder.
 Each run writes a report (JSON) to BACKUP_DIR. `restore` puts the originals back.
 """
@@ -26,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, worklog
+from . import __version__, everyword, worklog
 
 MANIFEST = ".pdfua-scan.json"
 
@@ -179,8 +180,8 @@ def _repair_one(p, out, lang, progress=None):
 
 
 def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, progress=None,
-             retag_tagged=False, server=None):
-    from .jobs import LOSS, coverage, explain, process, protection
+             retag_tagged=False, server=None, recheck=True, keep_tags=False):
+    from .jobs import LOSS, coverage, explain, process, protection, too_many
 
     root, backup = Path(root).resolve(), Path(backup).resolve()
     if backup == root:
@@ -199,8 +200,34 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
                                   "so are the originals and the record of what was fixed; choose a private folder")
     lock = __import__("threading").Lock()
 
+    def look_again(p, rel, h, ent):
+        """A file an earlier version finished: done again from its original when words in it are not read."""
+        def seen(why):
+            if not dry_run:
+                with lock:
+                    ent["rechecked"] = __version__
+                    save_manifest(backup, man)
+            return {"file": rel, "action": "skipped", "why": why}
+        try:
+            why = everyword.faults(p)
+        except Exception as e:  # noqa: BLE001 - reported, the file stays as it is
+            return {"file": rel, "action": "skipped", "why": f"could not be rechecked: {type(e).__name__}: {e}"}
+        if not why:
+            return seen("already remediated; every printed word is read")
+        original = backup / rel
+        if not original.exists() or _sha256(original) != ent.get("original_sha256"):
+            return {"file": rel, "action": "skipped", "why": f"{why}. Its original is gone from the backup or has changed"}
+        if tag_state(original)[0] == "tagged" and not retag_tagged:
+            if keep_tags:
+                return seen(f"{why}. It kept the tags it came with, as --keep-tags asks")
+            if not too_many([(n, t) for n, _, t in everyword.lost(p)]):
+                return seen(f"{why}. Too little to give up the tags it came with; --retag-tagged tags it afresh")
+        if dry_run:
+            return {"file": rel, "action": "would redo", "why": why}
+        return p, rel, h, "redo", why
+
     def check(p):
-        """What to do with a file: (path, name, hash, "tag" or "repair", failed rules), or a report line."""
+        """What to do with a file: (path, name, hash, "tag" or "repair", failed rules; or "redo", why), or a report line."""
         rel = str(p.relative_to(root))
         try:
             h = _sha256(p)
@@ -208,6 +235,8 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
             return {"file": rel, "action": "failed", "why": f"could not be read: {e}"}
         ent = man["files"].get(rel)
         if ent and ent.get("sha256") == h and ent.get("state") in ("remediated", "accessible"):
+            if recheck and ent["state"] == "remediated" and __version__ not in (ent.get("pdfua"), ent.get("rechecked")):
+                return look_again(p, rel, h, ent)
             return {"file": rel, "action": "skipped", "why": f"already {ent['state']}"}
         state, rules = tag_state(p)
         if state == "accessible":
@@ -223,8 +252,8 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
         if lost:
             return {"file": rel, "action": "kept original",
                     "why": "; ".join(LOSS[k] for k in lost) + ". Use `pdfua tag` to make a separate copy"}
-        # someone tagged it: their tags are kept and only the failing rules are fixed (repair),
-        # unless --retag-tagged asks for a fresh tagging
+        # someone tagged it: their tags are kept and only the failing rules are fixed (repair), unless
+        # that is not enough for a good file (see not_enough) or --retag-tagged asks for a fresh tagging
         return p, rel, h, "repair" if state == "tagged" and not retag_tagged else "tag", rules
 
     pdfs = list(find_pdfs(root, backup))  # listed first: files are replaced while the scan runs
@@ -239,6 +268,59 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
         return _finish(report, backup, dry_run)
     save_manifest(backup, man)
 
+    def tag_it(src, rel, out):
+        if not server:
+            return process(src, out, lang, True, progress)
+        try:
+            return remote_process(src, rel, server, out, progress)
+        except Exception as e:  # noqa: BLE001 - reported per file
+            return {"stage": "failed", "error": f"server: {e}"}
+
+    def verdict(st):
+        """What keeps a result from replacing the file: (action, why), or None."""
+        if st.get("retag_advised"):
+            return "kept original", f"{st.get('error')}: too little to repair, and --keep-tags asks for no other tags"
+        if st["stage"] != "done":
+            return "failed", st.get("error") or "tagging failed"
+        fs, cov = st.get("stats") or {}, coverage(st.get("stats") or {})
+        if st.get("verapdf") != "PASS":  # a repair lists the fonts itself, a tagging among its fonts
+            missing = fs.get("fonts_not_embedded") or (fs.get("fonts") or {}).get("not_embedded") or ()
+            return "kept original", "tagged file did not pass " + explain(st.get("rules") or [], missing)
+        if cov is None:
+            return "kept original", "no text was found to tag"
+        if cov < min_tagged:
+            return "kept original", f"only {cov:.0%} of the text could be tagged (minimum {min_tagged:.0%})"
+        if blocking := [w for w in st.get("problems") or [] if not w.startswith("only ")]:
+            return "kept original", "; ".join(blocking)
+        if n := fs.get("figure_alt_placeholder"):
+            return "kept original", f"{n} image(s) could not be described"
+        return None
+
+    def not_enough(st):
+        """Why the tags a file came with do not make a good file, repaired; empty when they do."""
+        if (bad := verdict(st)) is not None:
+            rules = st.get("rules") or []
+            if rules and all(r.startswith("7.21.") for r in rules):
+                return ""  # fonts: other tags do not help
+            return bad[1]
+        if too_many(gone := [(n, t) for n, _, t in everyword.lost(st["dest"])]):
+            return "printed but not read: " + "; ".join(f'page {n + 1} "{t[:60]}"' for n, t in gone[:3])
+        return "; ".join((st.get("stats") or {}).get("tag_warnings") or [])
+
+    def afresh(p, rel, out, old, why):
+        """A file whose own tags are not enough, tagged anew: the new result where it is a good one, else the old."""
+        from .repair import quality
+        (out / "new").mkdir(exist_ok=True)
+        new = tag_it(p, rel, out / "new")
+        bad = verdict(new)
+        if bad is None and not ((old.get("stats") or {}).get("tag_warnings") and quality(new["dest"])):
+            return new, True
+        if verdict(old) is None:
+            old["notes"] = [*(old.get("notes") or []), f"it kept the tags it came with, though: {why}. New tags were no better: "
+                            + (bad[1] if bad else "no usable headings either")]
+            return old, False
+        return new, True
+
     def one(p):
         # checked here, not all beforehand: the model starts on the first file while others are checked
         item = check(p)
@@ -246,47 +328,33 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
             with lock:
                 report["files"].append(item)
             return item
-        p, rel, h, mode, _ = item
+        p, rel, h, mode, why = item
+        src = backup / rel if mode == "redo" else p
+        first = man["files"][rel].get("original_sha256") if mode == "redo" else h  # of the file as it came
         out = work / hashlib.sha1(rel.encode()).hexdigest()[:12]
         was = man["files"].get(rel) or {}
         if was.get("state") == "kept" and was.get("pdfua") == __version__:
             shutil.rmtree(out, ignore_errors=True)  # the same version would do the same: read it afresh
         out.mkdir(parents=True, exist_ok=True)
+        was_poor = None
         if mode == "repair":
             st = _repair_one(p, out, lang, progress)
-            if st.get("retag_advised"):
-                rec = {"file": rel, "action": "kept original",
-                       "why": f"{st.get('error')}: too little to repair; --retag-tagged tags it afresh"}
-                with lock:
-                    man["files"][rel] = {"sha256": h, "state": "kept", "why": rec["why"], "checked": _now()}
-                    save_manifest(backup, man)
-                    report["files"].append(rec)
-                shutil.rmtree(out, ignore_errors=True)
-                return rec
-        elif server:
-            try:
-                st = remote_process(p, rel, server, out, progress)
-            except Exception as e:  # noqa: BLE001 - reported per file
-                st = {"stage": "failed", "error": f"server: {e}"}
+            poor = not_enough(st)
+            if keep_tags and poor and verdict(st) is None:
+                st["notes"] = [*(st.get("notes") or []), f"it kept the tags it came with, as --keep-tags asks: {poor}"]
+            elif poor and not keep_tags:
+                st, new = afresh(p, rel, out, st, poor)
+                if new:
+                    mode, was_poor = "tag", poor
         else:
-            st = process(p, out, lang, True, progress)
+            st = tag_it(src, rel, out)
         rec = {"file": rel, "pages": st.get("pages"), "secs": round(st.get("secs") or 0, 1)}
         cov = coverage(st.get("stats") or {})
         rec["tagged"] = round(cov, 3) if cov is not None else None
-        if st["stage"] != "done":
-            rec.update(action="failed", why=st.get("error") or "tagging failed")
-        elif st.get("verapdf") != "PASS":
-            fs = st.get("stats") or {}  # a repair lists them itself, a tagging among its fonts
-            missing = fs.get("fonts_not_embedded") or (fs.get("fonts") or {}).get("not_embedded") or ()
-            rec.update(action="kept original", why="tagged file did not pass " + explain(st.get("rules") or [], missing))
-        elif cov is None:
-            rec.update(action="kept original", why="no text was found to tag")
-        elif cov < min_tagged:
-            rec.update(action="kept original", why=f"only {cov:.0%} of the text could be tagged (minimum {min_tagged:.0%})")
-        elif blocking := [w for w in st.get("problems") or [] if not w.startswith("only ")]:
-            rec.update(action="kept original", why="; ".join(blocking))
-        elif (st.get("stats") or {}).get("figure_alt_placeholder"):
-            rec.update(action="kept original", why=f"{st['stats']['figure_alt_placeholder']} image(s) could not be described")
+        if was_poor:
+            rec["was"] = f"its own tags were not enough: {was_poor}"
+        if (bad := verdict(st)) is not None:
+            rec.update(action=bad[0], why=bad[1])
         elif _sha256(p) != h:
             rec.update(action="kept original", why="the file changed while it was being remediated")
         else:
@@ -302,11 +370,19 @@ def run_scan(root, backup, dry_run=False, min_tagged=0.9, lang="auto", jobs=2, p
                 rec.update(action="failed", why=f"swap failed: {e}")
         if st.get("notes"):
             rec["notes"] = st["notes"]
+        if mode == "redo":
+            rec["was"] = why
+            if rec["action"] != "replaced":
+                rec["why"] = f"{why}. Doing it again did not give a better file: {rec['why']}"
         with lock:
             if rec["action"] in ("replaced", "repaired"):
-                man["files"][rel] = {"sha256": _sha256(root / rel), "original_sha256": h,
+                man["files"][rel] = {"sha256": _sha256(root / rel), "original_sha256": first,
                                      "state": "remediated", "remediated": _now(), **(st.get("made_by") or {})}
-                worklog.add("scan", p, p, st, source_sha256=h, backup=str(backup / rel))
+                worklog.add("scan", p, p, st, source_sha256=first, backup=str(backup / rel))
+            elif mode == "redo":  # the finished file stays; a try that did not end is made again next time
+                if rec["action"] != "failed":
+                    man["files"][rel]["rechecked"] = __version__
+                rec["action"] = "kept as it was"
             else:
                 man["files"][rel] = {"sha256": h, "state": "failed" if rec["action"] == "failed" else "kept",
                                      "why": rec.get("why"), "checked": _now(), "pdfua": __version__}

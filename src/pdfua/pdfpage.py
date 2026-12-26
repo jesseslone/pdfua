@@ -30,6 +30,13 @@ def _locked(fn):
     return wrap
 
 
+# What was not closed is closed by Python's garbage collector, on whatever thread is running: that waits for its turn too.
+for _name in ("FPDF_CloseDocument", "FPDF_ClosePage", "FPDFText_ClosePage", "FPDFBitmap_Destroy", "FPDFPageObj_Destroy",
+              "FPDFFont_Close", "FPDF_CloseXObject", "FORM_OnBeforeClosePage", "FPDFDOC_ExitFormFillEnvironment"):
+    if hasattr(raw, _name):
+        setattr(raw, _name, _locked(getattr(raw, _name)))
+
+
 # ------------------------------------------------------------------ geometry
 @dataclass(frozen=True)
 class Matrix:
@@ -220,6 +227,23 @@ class Page:
         return sum(n for v, n in enumerate(px) if abs(v - ground) > 32) / max(1, sum(px))
 
     @_locked
+    def bare(self, r: "Rect", dpi=72) -> float:
+        """Share of pixels inside r that stand out from its ground where the page has no text: a word drawn as
+        a shape or a picture."""
+        words, sc = self.words(), dpi / 72
+        img = self._page.render(scale=sc, rotation=self.turn).to_pil().convert("L")
+        x0, y0 = max(0, int(r.x0 * sc)), max(0, int(r.y0 * sc))
+        img = img.crop((x0, y0, min(img.width, int(r.x1 * sc) + 1), min(img.height, int(r.y1 * sc) + 1)))
+        px = img.histogram()
+        ground = max(range(256), key=px.__getitem__)
+        for w in words:
+            box = [round((w[0] - 2) * sc) - x0, round((w[1] - 2) * sc) - y0, round((w[2] + 2) * sc) - x0, round((w[3] + 2) * sc) - y0]
+            if box[2] > 0 and box[3] > 0 and box[0] < img.width and box[1] < img.height:
+                img.paste(ground, tuple(box))
+        px = img.histogram()
+        return sum(n for v, n in enumerate(px) if abs(v - ground) > 32) / max(1, sum(px))
+
+    @_locked
     def print_size(self, r: "Rect", long=False) -> float | None:
         """Print size of the line of text in r (page space), measured on the page's picture: a scan has no
         fonts to ask. From the top of the capitals to the line the letters stand on, as points of type."""
@@ -250,6 +274,31 @@ class Page:
         return round((base + 1) / sc / 0.7, 1)
 
     # -- characters
+    @staticmethod
+    def _cell(tp, i):
+        """The advance box of character i, like a glyph cell. Its height is what the font claims for its tallest
+        sign: Cambria's is over five lines tall. Such a box is cut to the height of a line of type."""
+        l, b, r, t = tp.get_charbox(i, loose=True)
+        m = raw.FS_MATRIX()
+        if not raw.FPDFText_GetMatrix(tp.raw, i, ctypes.byref(m)):
+            return l, b, r, t
+        up = math.hypot(m.c, m.d)
+        size = raw.FPDFText_GetFontSize(tp.raw, i) * up
+        if size <= 0 or min(abs(m.c), abs(m.d)) > 0.1 * up:  # set askew: the box is as wide as it is high
+            return l, b, r, t
+        upright = abs(m.d) > abs(m.c)
+        if (t - b if upright else r - l) <= 2 * size:
+            return l, b, r, t
+        ox, oy = ctypes.c_double(), ctypes.c_double()
+        raw.FPDFText_GetCharOrigin(tp.raw, i, ctypes.byref(ox), ctypes.byref(oy))
+        x, y = ox.value, oy.value
+        tight = tp.get_charbox(i)  # what is drawn stays inside: a large sign may well be that tall
+        way = math.copysign(size, m.d if upright else m.c)
+        a, z = sorted((-0.25 * way, 0.95 * way))
+        if upright:
+            return l, min(y + a, tight[1]), r, max(y + z, tight[3])
+        return min(x + a, tight[0]), b, max(x + z, tight[2]), t
+
     @_locked
     def chars(self):
         """[(char, Rect, font name, render mode, generated)] in PDFium's text order."""
@@ -263,7 +312,7 @@ class Page:
             for i in range(tp.count_chars()):
                 u = raw.FPDFText_GetUnicode(tp.raw, i)
                 gen = bool(raw.FPDFText_IsGenerated(tp.raw, i))
-                l, b, r, t = tp.get_charbox(i, loose=True)  # advance box, like a glyph cell
+                l, b, r, t = self._cell(tp, i)
                 n = raw.FPDFText_GetFontInfo(tp.raw, i, buf, 256, ctypes.byref(flags))
                 font = buf.raw[:max(0, n - 1)].decode("utf-8", "replace") if n else ""
                 obj = raw.FPDFText_GetTextObject(tp.raw, i)
@@ -294,15 +343,28 @@ class Page:
                                    max(x.y1 for x in r), txt))
                 cur.clear()
 
-        prev = None
+        def end_line():
+            flush()
+            if line_words:
+                lines.append(line_words[:])
+                line_words.clear()
+
+        prev = broken = None  # broken: the letter before a line break, until the next letter shows whether it is one
         for ch, rect, _f, _m, gen in self.chars():
             if ch in "\r\n":
-                flush()
-                if line_words:
-                    lines.append(line_words[:])
-                    line_words.clear()
-                prev = None
+                if prev is None and broken is None:
+                    end_line()
+                broken, prev = prev or broken, None
                 continue
+            if broken is not None and not ch.isspace():
+                # drawn (Type 3) fonts written letter by letter get a break after each letter, and lose their
+                # spaces: a letter close by on the same line goes on with it
+                high, gap = max(1, broken.height), rect.x0 - broken.x1
+                if rect.is_empty or min(rect.y1, broken.y1) - max(rect.y0, broken.y0) < 0.6 * high or not -0.5 * high < gap < high:
+                    end_line()
+                elif gap > 0.15 * high:
+                    flush()
+                broken = None
             if ch.isspace() or ch == "\x00" and gen:
                 flush()
                 prev = None
@@ -313,9 +375,7 @@ class Page:
                 flush()
             cur.append((ch, rect))
             prev = rect if not rect.is_empty else prev
-        flush()
-        if line_words:
-            lines.append(line_words)
+        end_line()
         if self.rotation and len(lines) > 2:  # on a turned page PDFium can list the lines from the bottom up
             tops = [min(w[1] for w in ln) for ln in lines]
             if sum(b < a for a, b in zip(tops, tops[1:])) > 0.7 * (len(tops) - 1):

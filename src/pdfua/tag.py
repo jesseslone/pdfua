@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import argparse
 import io
+import difflib
 import json
+import math
 import re
+import shutil
 import unicodedata
 import sys
 import threading
@@ -34,7 +37,7 @@ from .pdfpage import Matrix, Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import blanks, headings, post, strayspace, tables
+from . import blanks, everyword, headings, post, strayspace, tables
 
 FONT = next((p for p in [Path.home() / "Library/Fonts/LiberationSans-Regular.ttf",
                          Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -430,7 +433,9 @@ def words_in_pictures(rdoc, pages, share=0.25):
                     and sum(b in have for b in _pieces(t)) < share * len(_pieces(t)))
         at = [k for k, e in enumerate(els) if pictured(e)]
         for k in at:
-            near = [j for step in (-1, 1) for j in [next((j for j in range(k + step, len(els) if step > 0 else -1, step) if j not in at), None)]
+            # (other lines of the letterhead may stand between, printed as text)
+            near = [j for step in (-1, 1) for j in [next((j for j in range(k + step, len(els) if step > 0 else -1, step)
+                                                          if not els[j].get("_unhidden")), None)]
                     if j is not None and str(els[j].get("role")) == "Figure"]
             if not near:
                 continue
@@ -481,6 +486,59 @@ def missing_text_boxes(page, els, share=0.25, prev_text=""):
         if page.drawn(r) < 0.02:
             continue
         out += own_boxes(i, e, r)
+    return out
+
+
+def missing_lines(page, els, least=3):
+    """[(box, text)] of the parts of paragraphs that are drawn as shapes while the rest is text: a run of words
+    the model read and the page's text lacks, between words it has, where something other than text is drawn."""
+    words = [w for w in page.words() if _norm(w[4])]
+    if not words:
+        return []
+    have, out = "".join(_norm(w[4]) for w in words), []
+    lines, owns = {}, [{_norm(t) for t in text_of(e).split()} for e in els]
+    for w in words:
+        lines.setdefault(w[5:7], []).append(_norm(w[4]))
+    # a line belongs to the paragraph that has most of its words, though others may have some
+    share = [{k: sum(t in own for t in ln) / len(ln) for k, ln in lines.items()} for own in owns]
+    most = {k: max((s[k] for s in share), default=0) for k in lines}
+    for e, mine_of in zip(els, share):
+        r = rect_of(e, page)
+        if r is None or r.is_empty or str(e.get("role")).lower() in ("artifact", "figure", "formula", "table"):
+            continue
+        said = [t for t in text_of(e).split() if _norm(t)]
+        if len(said) <= least or all(_norm(" ".join(said[k:k + least])) in have for k in range(0, len(said) - least + 1, least)):
+            continue
+        slack = 0.03 * page.rect.height
+        near = [w for w in words if r.x0 - 12 <= (w[0] + w[2]) / 2 <= r.x1 + 12 and r.y0 - slack <= (w[1] + w[3]) / 2 <= r.y1 + slack]
+        near = [w for w in near if mine_of[w[5:7]] >= max(0.5, 0.9 * most[w[5:7]])]
+        got = difflib.SequenceMatcher(None, [_norm(t) for t in said], [_norm(w[4]) for w in near], autojunk=False)
+        blocks = [b for b in got.get_matching_blocks() if b.size >= 2 or b.size and len(_norm(said[b.a])) >= 6]
+        if not blocks:
+            continue
+        mine = [w for b in blocks for w in near[b.b:b.b + b.size]]
+        x0, x1, high = min(r.x0, *(w[0] for w in mine)), max(r.x1, *(w[2] for w in mine)), sorted(w[3] - w[1] for w in mine)[len(mine) // 2]
+        edges = [(0, None, 0), *((b.a + b.size, near[b.b + b.size - 1], b.b + b.size) for b in blocks)]
+        starts = [*((b.a, near[b.b], b.b) for b in blocks), (len(said), None, None)]
+        for (a, before, i), (z, after, j) in zip(edges, starts):
+            text = " ".join(said[a:z])
+            bits = _pieces(_norm(text))
+            if z - a < least or len(_norm(text)) < 10 or sum(b in have for b in bits) >= 0.5 * len(bits):
+                continue
+            if before and after and sum(len(_norm(w[4])) for w in near[i:j]) >= 0.3 * len(_norm(text)):
+                continue  # other words stand there: the model misread them
+            top = before[3] if before else min(r.y0, after[1]) - high
+            low = after[1] if after else max(r.y1, before[3]) + high
+            if low - top >= 0.6 * high:
+                box = Rect(x0, max(0, top), x1, low)  # lines of their own
+            elif before and x1 - before[2] >= 30:
+                box = Rect(before[2] + 2, before[1], after[0] - 2 if after and abs(after[1] - before[1]) < 3 else x1, before[3])
+            elif after and after[0] - x0 >= 30:
+                box = Rect(x0, after[1], after[0] - 2, after[3])
+            else:
+                continue
+            if not box.is_empty and page.bare(box) >= 0.02:
+                out.append((box, text))
     return out
 
 
@@ -565,7 +623,7 @@ def add_text_layers(pdf, rdoc, pages, replaced=None, overlaid=None, partial=None
             # a page with a text layer can still show text that is only pixels (a scanned inset,
             # a pasted picture of a paragraph): what the model read there would vanish untagged
             prev = f" {' '.join(_norm_words(' '.join(text_of(e) for e in pages[pno - 1])))} " if pno else ""
-            boxes = missing_text_boxes(page, els, prev_text=prev) if els and writer is not None else []
+            boxes = missing_text_boxes(page, els, prev_text=prev) + missing_lines(page, els) if els and writer is not None else []
             if boxes:
                 writer.write(pg, page, boxes)
                 if partial is not None:
@@ -646,10 +704,18 @@ def layer_hidden(pdf, oc) -> bool:
     return not listed("/ON") if str(d.get("/BaseState", "/ON")) == "/OFF" else listed("/OFF")
 
 
-_W = re.compile(r"[a-z0-9]+")
+_W = re.compile(r"[^\W_]+")  # letters and digits of any script
 
 
 def _norm(w):
+    """The letters and digits of a word, to find it on the page. Left out are what the page draws or stores in
+    another way than a model writes it: lowered digits, the italics of mathematics, a Greek letter or two."""
+    if not w.isascii():
+        w = unicodedata.normalize("NFKC", "".join(c for c in w if not unicodedata.decomposition(c).startswith("<sub")
+                                                  and not 0x1D400 <= ord(c) <= 0x1D7FF))
+        greek = [c for c in w if "\u0370" <= c <= "\u03ff"]
+        if 0 < len(greek) < 3:
+            w = "".join(c for c in w if c not in greek)
     return "".join(_W.findall(w.lower()))
 
 
@@ -1090,14 +1156,16 @@ class Assigner:
         # an unmatched word inside an element's box, equal to one of that element's still-unused
         # words (a lone page number "7" and its artifact), is that word: single-word matches are
         # too weak for the alignment passes, but the box makes them safe
-        for k, w in enumerate(words):
-            if lab[k] is not None or ws[k] == "\x00":
-                continue
-            hits = [j for j in range(len(seq)) if not used[j] and seq[j] == ws[k]
-                    and owner[j] in boxes and inside(k, owner[j])]
-            if len({owner[j] for j in hits}) == 1:
-                j = hits[0]
-                lab[k], tok[k], used[j] = owner[j], j, True
+        def claim():
+            for k in range(len(words)):
+                if lab[k] is not None or ws[k] == "\x00":
+                    continue
+                hits = [j for j in range(len(seq)) if not used[j] and seq[j] == ws[k]
+                        and owner[j] in boxes and inside(k, owner[j])]
+                if len({owner[j] for j in hits}) == 1:
+                    j = hits[0]
+                    lab[k], tok[k], used[j] = owner[j], j, True
+        claim()
         # In a table, where the wrong place is the wrong cell: two cells' words printed so close that they
         # read as one ("OwnerStatus") are cut where the model's words meet, and a word spelt a little
         # differently (a slip the model put right) is the unused word it is most like
@@ -1146,6 +1214,7 @@ class Assigner:
                 for j, k in take.items():
                     used[int(tok[k])] = False
                     lab[k], tok[k], used[j] = i, j, True
+        claim()  # a word that moved leaves its place to its like ("(907)" of the next column)
         # a word drawn twice in one place (a shadow, a heavier look) belongs where its twin does
         twins = {}
         for k, w in enumerate(words):
@@ -1235,6 +1304,16 @@ class Assigner:
         self.tables = {i for i, e in enumerate(els) if str(e.get("role")) == "Table"}
         self.nwords = len(words)
 
+    def _around(self, y):
+        """The numbers of the words whose line is within 5 points of this height."""
+        if (bands := getattr(self, "bands", None)) is None:
+            bands = self.bands = {}
+            for wk, (r, l, _) in enumerate(self.words):
+                if l is not None:
+                    for b in range(math.floor((r.y0 - 6) / 10), math.floor((r.y1 + 6) / 10) + 1):
+                        bands.setdefault(b, []).append(wk)
+        return bands.get(math.floor(y / 10), ())
+
     def __call__(self, x, y):
         line = p = Point(x, y) * self.tm
         # probe inside the letters, not on the baseline: loose word boxes of the next line start
@@ -1245,19 +1324,27 @@ class Assigner:
         if any(x0 - 1 <= p.x <= x1 and y0 - 1 <= p.y <= y1 + 1 for x0, y0, x1, y1 in self.line_numbers):
             self.last_tok, self.last_gap, self.last_at = None, 0, None
             return ("art", None)
-        best = None
-        for wk, (r, l, t) in enumerate(self.words):
-            if l is None:
-                continue
-            dx = 0 if r.x0 - 1 <= p.x <= r.x1 else min(abs(p.x - r.x0), abs(p.x - r.x1))
-            dy = 0 if r.y0 - 1 <= p.y <= r.y1 + 1 else min(abs(p.y - r.y0), abs(p.y - r.y1))
-            size = getattr(self, "size", 0) or 0
-            # tie-break among boxes at the point: the one whose height fits the font size drawing here
-            d = dx + 3 * dy + (0.01 * abs(r.height - 1.15 * size) if size else 0.001 * r.height)
-            if best is None or d < best[0]:
-                best = (d, l, t, wk, dx)
+        best, near = None, self._around(p.y)
+
+        def closest(among, best):
+            for wk in among:
+                r, l, t = self.words[wk]
+                if l is None:
+                    continue
+                dy = 0 if r.y0 - 1 <= p.y <= r.y1 + 1 else min(abs(p.y - r.y0), abs(p.y - r.y1))
+                if best is not None and 3 * dy >= best[0]:
+                    continue  # no nearer, wherever it stands along its line
+                dx = 0 if r.x0 - 1 <= p.x <= r.x1 else min(abs(p.x - r.x0), abs(p.x - r.x1))
+                # tie-break among boxes at the point: the one whose height fits the font size drawing here
+                d = dx + 3 * dy + (0.01 * abs(r.height - 1.15 * size) if size else 0.001 * r.height)
+                if best is None or d < best[0]:
+                    best = (d, l, t, wk, dx)
+            return best
+        best = closest(near, None)
+        if best is None or best[0] >= 15:  # a word of another line, 5 points off or more, may be nearer
+            best = closest(range(len(self.words)), None)
         # where a marker's box and a word of the line above or below overlap, the one on this line has it
-        here = [(abs(line.y - r.y0 - 0.8 * r.height), wk) for wk, (r, l, _) in enumerate(self.words)
+        here = [(abs(line.y - r.y0 - 0.8 * r.height), wk) for wk in near for r, l, _ in [self.words[wk]]
                 if l is not None and r.x0 - 1 <= p.x <= r.x1 and r.y0 - 1 <= p.y <= r.y1 + 1]
         if len(here) > 1 and (at := min(here)[1]) in self.marker_words and _stands_in(self.words[at][0], line):
             best = (0, self.words[at][1], self.words[at][2], at, 0)
@@ -1725,8 +1812,8 @@ def tag_page(pdf, pg, els, assign, page_index, mcid_sink, stats, overlay=False):
                 if at and dotted == len(at):
                     kind, dotted = "orphan_dots", 0
 
-            def is_marker(p):
-                return marker is not None and _stands_in(marker[0], p)
+            def is_marker(p):  # (the text may have turned out to be another item's since)
+                return marker is not None and assign.markers.get(idx) is marker and _stands_in(marker[0], p)
             # (a bullet drawn twice for a heavier look is one bullet)
             if kind == "el" and whose is None and glyphs and (len(glyphs) >= 3 or marker and els[idx].get("_lbl")) \
                     and all(_drawn_at(drawn, g) for g in glyphs):
@@ -1977,12 +2064,25 @@ def _cell_by_place(ms, hdr, nc, short=()):
         best = min(spans, key=lambda k: away(spans[k], v))
         return best if now not in spans or away(spans[best], v) + margin < away(spans[now], v) else now
 
+    def shifted(it):
+        r, c = it[5][0], min(it[5][1], nc - 1)
+        return moved(core_r, r, it[3], 2, 6), moved(core_c, c, it[2], 2, 12)
+
+    # letters drawn one at a time stand or move together: a line's first ones lie outside the middle of their
+    # column, and would go to the next column's cell without the rest
+    stay, run = set(), []
+    for it in [*sorted(body, key=lambda it: (it[5], round(it[3]), it[2])), None]:
+        if run and (it is None or it[5] != run[-1][5] or abs(it[3] - run[-1][3]) > 1 or it[2] - run[-1][2] > 1.2 * (it[9] if len(it) > 9 else 0)):
+            if len(run) > 1 and any(shifted(x) == (x[5][0], min(x[5][1], nc - 1)) for x in run):
+                stay |= {x[1] for x in run}
+            run = []
+        if it is not None:
+            run.append(it)
+
     def cell(it):
         r, c = it[5][0], min(it[5][1], nc - 1)
         if it[4] == int(it[4]):
-            if r < hdr or r in short:
-                return r, c
-            return moved(core_r, r, it[3], 2, 6), moved(core_c, c, it[2], 2, 12)
+            return (r, c) if r < hdr or r in short or it[1] in stay else shifted(it)
         return nearest(rows, r, it[3], 1), nearest(cols, c, it[2], 6)
     return cell
 
@@ -2811,14 +2911,36 @@ def reading_order(items, tol=3.0):
     return out
 
 
-def words_not_heard(path, pages, least=5) -> list:
+def _only_misread(run, e, page, said) -> bool:
+    """The model read these words of element e, and the page's own text says otherwise: it has nearly the same
+    ones, and they are heard, or nothing is drawn there besides text that could hold them."""
+    w = re.findall(r"(?:[^\W_]|[\x00\ufffd])+", unicodedata.normalize("NFKC", page.text()).lower())
+    want = "".join(run)
+    if want in "".join(w):
+        return False  # printed so, and yet not heard
+    best = max((w[i:i + n] for n in range(max(1, len(run) - 1), len(run) + 2) for i in range(len(w) - n + 1)),
+               key=lambda x: _alike("".join(x), want), default=[])
+    near = "".join(best)
+    if _alike(near, want) >= 0.75:
+        return not re.search(r"[\x00\ufffd]", near) and near in said
+    r = rect_of(e, page)
+    return r is not None and not r.is_empty and page.bare(r) < 0.002
+
+
+def _alike(a, b) -> float:
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return m.ratio() if m.real_quick_ratio() >= 0.7 and m.quick_ratio() >= 0.7 else 0.0
+
+
+def words_not_heard(path, pages, least=5, own=None) -> list:
     """[(page, words)] the model read as content that the finished file does not give to a listener:
     five or more words in a row, whatever the reason. Mathematics and tables are written in another way
-    than they are read, so they are left out."""
+    than they are read, so they are left out. own: {page index: page} of the pages whose text is their own,
+    which settles what the model misread."""
     from . import readback
 
-    def words(t):
-        return re.findall(r"[^\W_]+", t.lower())
+    def words(t):  # ("ffi" can be one sign in the file)
+        return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", t).lower())
     said = "".join("".join(words(i["text"] or "")) for i in readback.walk(path))
     out = []
     for p, els in enumerate(pages):
@@ -2831,7 +2953,8 @@ def words_not_heard(path, pages, least=5) -> list:
                 if k < len(w) and not any("".join(w[max(0, j):j + 3]) in said for j in (k - 2, k - 1, k)):
                     run.append(w[k])
                     continue
-                if len(run) >= least and sum(len(x) > 2 for x in run) >= 0.6 * len(run):
+                if len(run) >= least and sum(len(x) > 2 for x in run) >= 0.6 * len(run) \
+                        and not (own and p in own and _only_misread(run, e, own[p], said)):
                     out.append((p + 1, " ".join(run)))
                 run = []
     return out
@@ -3440,6 +3563,9 @@ def name_missing_glyph_boxes(pdf):
         fonts = pg.obj.get("/Resources", {}).get("/Font", {})
         if not any(str(f.get("/Subtype")) == "/Type0" for f in fonts.values()):
             continue
+        if not any(isinstance(v, pikepdf.String) and b"\0\0" in bytes(v) for args, op in pikepdf.parse_content_stream(pg, "Tj TJ")
+                   for v in (args[0] if str(op) == "TJ" else args)):
+            continue
         ops, cur, saved, changed = list(pikepdf.parse_content_stream(pg)), None, [], False
         for n, (args, op) in enumerate(ops):
             o = str(op)
@@ -3588,6 +3714,54 @@ def infer_codes(fpages, pages, unresolved):
     return {k: max(v, key=v.get) for k, v in votes.items()}
 
 
+def _unnamed(font, codes) -> set:
+    """The drawn codes of a composite font that its own table does not name, or names "unknown"."""
+    from .fonts import _parse_tounicode_cmap
+    have = _parse_tounicode_cmap(font.ToUnicode.read_bytes()) if isinstance(font.get("/ToUnicode"), pikepdf.Stream) else {}
+    return {c for c in codes if have.get(c, 0xFFFD) in (0, 0xFFFD, 0xFFFE, 0xFEFF)}
+
+
+def infer_joined(pdf, fpages, pages):
+    """Letters joined in one glyph ("ti", "tt") that a composite font calls unknown, from the model's reading
+    of the words they stand in. The unknown characters of a page stand in the order they are drawn, so the
+    n-th one in the text is the n-th code. Returns {(font name without its subset mark, code): letters}."""
+    unnamed = {f.objgen: _unnamed(f, codes) for f, codes in _used_cids(pdf)}
+    if not any(unnamed.values()):
+        return {}
+    votes = {}
+    for pg, fp, els in zip(pdf.pages, fpages, pages):
+        drawn = {}  # font name -> its unnamed codes as drawn
+        for font, codes in _shown_cids(pg):
+            drawn.setdefault(_base(font), []).extend(c for c in codes if c in unnamed.get(font.objgen, ()))
+        drawn = {b: iter(c) for b, c in drawn.items() if c and len(c) == sum(
+            ch in "\x00\ufffd" and (fn or "").split("+")[-1] == b for ch, _, fn, *_ in fp.chars())}
+        if not drawn:
+            continue
+        said = set(re.findall(r"[^\W_]+", " ".join(text_of(e) for e in els if isinstance(e, dict))))
+        word = []  # letters, and (font name, code) for the unnamed
+        for ch, _, fn, *_ in [*fp.chars(), (" ", None, "", 0, True)]:
+            base = (fn or "").split("+")[-1]
+            if ch in "\x00\ufffd":
+                word.append((base, next(drawn[base])) if base in drawn else None)
+                continue
+            if ch.isalnum():
+                word.append(ch)
+                continue
+            gaps = {x for x in word if not isinstance(x, str)}
+            if gaps and None not in gaps and sum(isinstance(x, str) for x in word) >= 2:
+                group = {g: f"g{i}" for i, g in enumerate(gaps)}
+                seen, pat = set(), ""
+                for x in word:
+                    pat += re.escape(x) if isinstance(x, str) else f"(?P={group[x]})" if x in seen else f"(?P<{group[x]}>[^\\W\\d_]{{1,3}})"
+                    seen.add(x)
+                for m in filter(None, (re.fullmatch(pat, w) for w in said)):
+                    for g, i in group.items():
+                        v = votes.setdefault(g, {})
+                        v[m[i]] = v.get(m[i], 0) + 1
+            word = []
+    return {g: max(v, key=v.get) for g, v in votes.items()}
+
+
 def complete_tounicode(pdf, hints=None):
     """PDF/UA 7.21.7: every used code needs a Unicode value. For simple fonts, add the codes the
     existing ToUnicode lacks, from glyph names via the Adobe Glyph List. Returns fonts changed."""
@@ -3639,20 +3813,20 @@ def complete_tounicode(pdf, hints=None):
     return changed
 
 
-def _used_cids(pdf):
-    """Two-byte codes each Identity-encoded Type0 font actually draws, across pages and forms."""
-    used, seen = {}, set()
-
-    def walk(owner, res):
-        if res is None or owner.objgen in seen:
+def _shown_cids(page, seen=None):
+    """(Type0 font, two-byte codes) of each string shown in an Identity-encoded font, in drawing order, graphics
+    included. seen: drawings to pass over, for a caller that wants each once."""
+    def walk(owner, res, inside):
+        if res is None or owner.objgen in inside or seen is not None and owner.objgen in seen:
             return
-        seen.add(owner.objgen)
-        fonts = res.get("/Font") or {}
+        if seen is not None:
+            seen.add(owner.objgen)
+        fonts, forms = res.get("/Font") or {}, res.get("/XObject") or {}
         cur = None
         try:
-            ops = pikepdf.parse_content_stream(owner)
+            ops = pikepdf.parse_content_stream(owner, "Tf Tj TJ ' \" Do")
         except Exception:
-            ops = []
+            return
         for operands, op in ops:
             o = str(op)
             if o == "Tf" and operands:
@@ -3660,25 +3834,31 @@ def _used_cids(pdf):
                 cur = f if isinstance(f, pikepdf.Dictionary) and f.get("/Subtype") == "/Type0" \
                     and str(f.get("/Encoding")) == "/Identity-H" else None
             elif cur is not None and o in ("Tj", "TJ", "'", '"'):
-                arr = operands[0] if o == "TJ" else operands[-1:]
-                for v in arr:
+                for v in operands[0] if o == "TJ" else operands[-1:]:
                     if isinstance(v, pikepdf.String):
                         b = bytes(v)
-                        used.setdefault(cur.objgen, (cur, set()))[1].update(
-                            b[i] << 8 | b[i + 1] for i in range(0, len(b) - 1, 2))
-        for x in (res.get("/XObject") or {}).values():
-            if isinstance(x, pikepdf.Stream) and x.get("/Subtype") == "/Form":
-                walk(x, x.get("/Resources") or res)
+                        yield cur, [b[i] << 8 | b[i + 1] for i in range(0, len(b) - 1, 2)]
+            elif o == "Do" and operands:
+                x = forms.get(str(operands[0]))
+                if isinstance(x, pikepdf.Stream) and x.get("/Subtype") == "/Form":
+                    yield from walk(x, x.get("/Resources") or res, inside | {owner.objgen})
+    yield from walk(page.obj, page.obj.get("/Resources"), frozenset())
 
+
+def _used_cids(pdf):
+    """Two-byte codes each Identity-encoded Type0 font actually draws, across pages and forms."""
+    used, seen = {}, set()
     for page in pdf.pages:
-        walk(page.obj, page.obj.get("/Resources"))
+        for font, codes in _shown_cids(page, seen):
+            used.setdefault(font.objgen, (font, set()))[1].update(codes)
     return used.values()
 
 
-def complete_tounicode_cid(pdf):
+def complete_tounicode_cid(pdf, joined=None):
     """PDF/UA 7.21.7 for Identity-H Type0 fonts: every drawn code gets a Unicode value, from the
     embedded font's own cmap or glyph name; a code whose glyph the font lacks draws nothing and
-    gets a zero-width space. Existing entries are kept. Returns fonts changed."""
+    gets a zero-width space. Existing entries are kept, unless they say "unknown" and `joined`
+    (see infer_joined) knows better. Returns fonts changed."""
     import io
     from fontTools.agl import toUnicode
     from fontTools.ttLib import TTFont
@@ -3692,7 +3872,8 @@ def complete_tounicode_cid(pdf):
             except Exception:
                 have = {}
         bad = {c for c, u in have.items() if (u if isinstance(u, int) else (ord(u[0]) if u else 0)) in (0, 0xFEFF, 0xFFFE)}
-        missing = {c for c in codes if c not in have or c in bad}
+        known = {c: t for c in _unnamed(font, codes) if (t := (joined or {}).get((_base(font), c)))}
+        missing = {c for c in codes if c not in have or c in bad or c in known}
         if not missing:
             continue
         names, rev = None, {}
@@ -3707,6 +3888,9 @@ def complete_tounicode_cid(pdf):
             names = None
         add = {}
         for c in sorted(missing):
+            if c in known:
+                add[c] = known[c]
+                continue
             if names is not None and c >= len(names):
                 add[c] = "\u200b"  # no such glyph: nothing is drawn
                 continue
@@ -3836,11 +4020,9 @@ def read_silenced(rdoc, pages, min_words=15) -> int:
         for e in odd:
             bits, r = _pieces(letters(text_of(e))), rect_of(e, page)
             printed = sum(b in have for b in bits) / len(bits)
-            if len(text_of(e).split()) < 4:
-                continue
-            if printed >= 0.6:
+            if printed >= 0.6 and len(text_of(e).split()) >= 2:
                 e["role"] = "P"
-            elif (printed < 0.25 and r is not None and not needs_text_layer(page) and page.drawn(r) >= 0.02
+            elif (len(text_of(e).split()) >= 4 and printed < 0.25 and r is not None and not needs_text_layer(page) and page.drawn(r) >= 0.02
                   and not any(r.x0 < (w[0] + w[2]) / 2 < r.x1 and r.y0 < (w[1] + w[3]) / 2 < r.y1 for w in page.words())):
                 e.update(role="Figure", alt=" ".join(text_of(e).split()))
             else:
@@ -3891,9 +4073,27 @@ def main(argv=None):
 
 
 def _run(a):
+    stats = _run_once(a)
+    lost, given = everyword.lost(a.out), 0
+    if lost:  # what nobody reads gets a place of its own, and the file is tagged again
+        first = Path(a.out).with_suffix(".~first.pdf")
+        shutil.copyfile(a.out, first)
+        again = _run_once(a, lost)
+        left = everyword.lost(a.out)
+        if sum(len(t.split()) for *_, t in left) < sum(len(t.split()) for *_, t in lost):
+            stats, given, lost = again, len(lost), left
+        else:
+            shutil.copyfile(first, a.out)
+        first.unlink()
+    stats["lines_given_a_place"] = given
+    stats["words_lost"] = [(p + 1, t) for p, _, t in lost]
+    return stats
+
+
+def _run_once(a, more=()):
     opened = []
     try:
-        return _run_open(a, opened)
+        return _run_open(a, opened, more)
     finally:
         for d in opened:
             d.close()
@@ -3913,7 +4113,7 @@ def turn_upright(pdf, src) -> list:
     return turned
 
 
-def _run_open(a, opened):
+def _run_open(a, opened, more=()):
     src = Path(a.pdf)
     rep = Path(a.out).with_suffix(".~source.pdf")
     with pikepdf.open(src) as raw:  # qpdf rebuilds a broken xref that MuPDF refuses
@@ -3928,6 +4128,7 @@ def _run_open(a, opened):
     definition_lists(pages, rdoc)
     in_pictures = words_in_pictures(rdoc, pages)
     read_silenced(rdoc, pages)
+    everyword.give_a_place(more, pages, list(rdoc))
     replaced = []
     tmp = Path(a.out).with_suffix(".~stage1.pdf")
     with pikepdf.open(rep) as wdoc:
@@ -3938,7 +4139,7 @@ def _run_open(a, opened):
         wdoc.save(tmp, compress_streams=True)
     rdoc.close()
     # PDF/UA 7.21.4.1: embed substitutes for unembedded fonts (old pipeline's fonts.py)
-    from .fonts import embed_fonts, look_alikes, not_embedded
+    from .fonts import embed_fonts, fit_cid_programs, look_alikes, not_embedded
     tmp2 = tmp.with_suffix(".fonts.pdf")
     fstats = embed_fonts(tmp, tmp2)
     tmp2.replace(tmp)
@@ -4019,8 +4220,10 @@ def _run_open(a, opened):
     stats["checkmarks_redrawn"] = redraw_dingbat_checks(pdf)
     stats["missing_glyph_boxes_named"] = name_missing_glyph_boxes(pdf)
     hints = infer_codes(fdoc_pages_rects, pages, unresolved_codes(pdf))
-    stats["tounicode_completed"] = complete_tounicode(pdf, hints) + complete_tounicode_cid(pdf)
-    stats["glyphs_inferred"] = {f"{b}:{c}": t for (b, c), t in hints.items()}
+    joined = infer_joined(pdf, fdoc_pages_rects, pages)
+    stats["tounicode_completed"] = complete_tounicode(pdf, hints) + complete_tounicode_cid(pdf, joined)
+    stats["glyphs_inferred"] = {f"{b}:{c}": t for (b, c), t in {**hints, **joined}.items()}
+    fit_cid_programs(pdf, _used_cids(pdf))
     fix_font_dicts(pdf)
     stats["hidden_ocr_fonts_fixed"] = fix_hidden_ocr_fonts(pdf)
     stats["blanks_said"] = 0  # (after the fonts: their tables tell which code is an underscore)
@@ -4040,7 +4243,7 @@ def _run_open(a, opened):
         _formula_alts(a.out)
         stats["inline_formulas"] = _told.formulas[0]
     stats["empty_headings_dropped"] = drop_empty_headings(a.out)
-    stats["words_not_heard"] = words_not_heard(a.out, pages)
+    stats["words_not_heard"] = words_not_heard(a.out, pages, own={i: p for i, p in enumerate(fdoc_pages_rects) if i not in added and i not in overlaid})
     return {"out": a.out, "scan_pages_given_text": added, "ocr_layers_replaced": replaced, "pages_overlaid": sorted(overlaid), "pixel_text_given": partial, "fonts": {**{k: v for k, v in fstats.items() if isinstance(v, (int, bool))}, "not_embedded": not_embedded(fstats), "look_alikes": look_alikes(fstats)}, **stats}
 
 

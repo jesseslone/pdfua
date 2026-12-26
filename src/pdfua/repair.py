@@ -383,6 +383,13 @@ def tag_quality(pdf, texts, rm):
     return out, heads
 
 
+def quality(path) -> list:
+    """What is wrong with a finished file's headings (see tag_quality)."""
+    from . import readback
+    with pikepdf.open(path) as pdf:
+        return tag_quality(pdf, readback.page_mcid_text(path), _role_map(pdf))[0]
+
+
 def _parents(pdf):
     """The parent tree as a writable number tree; made when missing."""
     root = pdf.Root.StructTreeRoot

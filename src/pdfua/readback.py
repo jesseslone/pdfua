@@ -66,8 +66,8 @@ class MCDevice(PDFDevice):
                         pass
             elif isinstance(obj, (int, float)):
                 adv -= obj * 0.001 * size
-                if obj < -250 and out and not out[-1].isspace():
-                    out.append(" ")  # a kerning gap wider than a quarter em is a word space (TeX sets no spaces)
+                if obj < -200 and out and not out[-1].isspace():
+                    out.append(" ")  # a gap of more than a fifth of an em is a word space (TeX sets no spaces)
         ex, ey = (x, y + adv) if upright else (x + adv * scale, y)
         textstate.linematrix = (ex, ey)
         ux, uy = apply_matrix_norm(mat, (0, 1) if upright else (1, 0))

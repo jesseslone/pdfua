@@ -192,10 +192,10 @@ def cmd_scan(a):
     set_concurrency(a.jobs or int(os.environ.get("PDFUA_VLM_CONCURRENCY") or 2))
     r = run_scan(a.folder, a.backup, a.dry_run, a.min_tagged, a.lang,
                  a.jobs or int(os.environ.get("PDFUA_VLM_CONCURRENCY") or 2), update,
-                 retag_tagged=a.retag_tagged, server=a.server)
+                 retag_tagged=a.retag_tagged, server=a.server, recheck=a.recheck, keep_tags=a.keep_tags)
     print(file=sys.stderr)
     for f in r["files"]:
-        why = f" ({f['why']})" if f.get("why") else ""
+        why = f" ({w})" if (w := f.get("why") or f.get("was")) else ""
         print(f"{f['action']:>16}  {f['file']}{why}")
         for note in f.get("notes") or []:
             print(" " * 18 + "- " + note)
@@ -364,8 +364,13 @@ def main(argv=None):
     sc.add_argument("--dry-run", action="store_true", help="list what would be done, change nothing")
     sc.add_argument("--min-tagged", type=float, default=0.9,
                     help="replace a file only if at least this share of its text was tagged (default 0.9)")
-    sc.add_argument("--retag-tagged", action="store_true",
-                    help="tag files that already have tags afresh (default: keep their tags, fix only what fails)")
+    tags = sc.add_mutually_exclusive_group()
+    tags.add_argument("--retag-tagged", action="store_true",
+                      help="tag every file that already has tags afresh (default: only where repairing its own tags is not enough)")
+    tags.add_argument("--keep-tags", action="store_true", help="never replace the tags a file came with, only repair them")
+    sc.add_argument("--recheck", action=argparse.BooleanOptionalAction, default=True,
+                    help="after an update, look once at the files an earlier version finished, without the model, and "
+                    "do again those with words nobody reads or read out of order (on unless --no-recheck)")
     sc.add_argument("--server", help="a running `pdfua serve` (e.g. http://host:8765): files are tagged there "
                     "and show up on its page; backups and swaps happen here")
     sc.add_argument("--lang", default="auto")

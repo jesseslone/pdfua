@@ -227,8 +227,11 @@ pdfua scan /shared/policies --backup /shared/policies-originals
 pdfua restore /shared/policies --backup /shared/policies-originals          # undo
 ```
 
-checks every PDF under the folder. Files that already pass are left alone, tagged files are
-repaired, untagged ones are tagged. A new file replaces the original only if it passes veraPDF,
+checks every PDF under the folder. No other options are needed for a good result: files that already
+pass are left alone, untagged ones are tagged, and tagged files have their own tags repaired. Where
+that is not enough (they still fail, leave text unread, or have no usable headings) the file is tagged
+afresh, if that gives a better one. `--keep-tags` never replaces a file's own tags; `--retag-tagged`
+always does. A page that was not read well is read once more before a file is given up. A new file replaces the original only if it passes veraPDF,
 at least 90% of its text was tagged (`--min-tagged`) and nothing was flagged; signed and
 restricted files are left alone; the original is copied to the backup
 folder first, under the same relative path, and the swap is a single rename. Progress is kept in
@@ -236,6 +239,12 @@ folder first, under the same relative path, and the swap is a single rename. Pro
 resumes. Each run writes a report of every file and why it was or was not changed. All of this goes in the
 backup folder; nothing is added to the scanned folder. **If you scan a website's files, keep the
 backup folder outside the website**, or the originals and the reports can be downloaded.
+
+After an update, run the same command again. Files that were held back are tried with the new version, and
+the files an earlier version finished are looked at once: the words printed on each page are compared with
+what the tags give a screen reader, without calling the model, and a file is tagged again from its original
+only when words are missing or read out of order. If that does not give a better file, the finished one
+stays. `--no-recheck` skips this. Keep the backup folder: redone files start from the originals in it.
 
 With `--server http://host:8765` the files are tagged by a running `pdfua serve` and show up on
 its page as they go; backups and swaps still happen where the scan runs. The page has a setting
@@ -267,9 +276,11 @@ PDF/UA requires every font to be inside the file. For each font a PDF names but 
 2. **Otherwise an open look-alike is embedded** (Liberation, fitted to the original letter widths, so
    the layout stays as it was). The report names the fonts it stands in for.
 
-Fonts already inside the PDF are never replaced. The checks, crosses and boxes of
-Zapf Dingbats are drawn with a small font that comes with pdfua. Other symbol fonts (Symbol, Wingdings,
-Webdings) and barcode fonts have no look-alike, so they are left as they are.
+Fonts already inside the PDF are never replaced. Open versions of the symbol fonts Zapf Dingbats and
+Symbol come with pdfua. Wingdings, Webdings and other symbol fonts are embedded when they are installed
+(Windows and macOS have them, Linux does not). A Code 39 barcode ("3 of 9") is drawn anew from its text when
+its font is missing, so it scans as the same characters. Other barcode fonts (Code 128, for example) have no
+look-alike: without the real one they are left as they are.
 
 `PDFUA_EMBED_FONTS` changes this: `substitute` (the default) does both steps, `installed` only the
 first, `off` neither. In Docker, `setup.sh` or `setup.ps1` gives the container your fonts
@@ -285,8 +296,8 @@ names the missing font, so install that one and run the file again.
   look-alikes off. Change it to `substitute`.
 - *On Linux without Docker*, install the `fonts-liberation` package to have the look-alikes. Windows
   and macOS do not come with them, but have the fonts most office PDFs name.
-- *Wingdings and other symbol fonts* that are not in the file cannot be added yet, except the checks,
-  crosses and boxes of Zapf Dingbats.
+- *Wingdings and Webdings* have no open look-alike: install the real font. Windows and macOS
+  have them; on Linux they have to be added.
 
 **The letters look slightly different from the original.** A look-alike was used; the report says for
 which font. Install the real one and run the file again.

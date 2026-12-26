@@ -69,7 +69,7 @@ def test_unusable_replies_fail_and_write_nothing(tmp_path, model, reply):
 
 def test_failure_midway_fails_then_resumes(tmp_path, model):
     src = make_pdf(tmp_path / "a.pdf", pages=3)
-    model.reply = lambda n: GOOD if n != 2 else OSError("down")
+    model.reply = lambda n: GOOD if n not in (2, 4) else OSError("down")
     st = jobs.process(src, tmp_path / "out")
     assert st["stage"] == "failed" and "page 2 of 3" in st["error"]
     model.reply, model.calls = GOOD, 0
@@ -157,7 +157,8 @@ def test_json_output_with_parallel_documents(tmp_path, model, capsys):
     assert [g["stats"]["text_tagged"] for g in got] == [3 * (i + 1) for i in range(6)]
 
 
-@pytest.mark.parametrize("reply,action", [(GOOD, "replaced"), (HIDDEN, "kept original"), (PARTLY_HIDDEN, "kept original"), ("no", "failed")])
+@pytest.mark.parametrize("reply,action", [(GOOD, "replaced"), (HIDDEN, "replaced"), (PARTLY_HIDDEN, "replaced"),
+                                          (json.dumps({"elements": []}), "kept original"), ("no", "failed")])
 def test_scan_replaces_only_good_results(tmp_path, model, monkeypatch, reply, action):
     monkeypatch.setattr(scan.shutil, "which", lambda _: "/bin/true")
     src = make_pdf(tmp_path / "in/a.pdf", pages=2)
@@ -169,6 +170,7 @@ def test_scan_replaces_only_good_results(tmp_path, model, monkeypatch, reply, ac
         assert src.read_bytes() == before
     else:
         assert src.read_bytes() != before and (tmp_path / "bak/a.pdf").read_bytes() == before
+        assert all(_heard(src).count(t) >= 2 for t in LINES)  # what was called decoration too, on both pages
         scan.run_restore(tmp_path / "in", tmp_path / "bak")
         assert src.read_bytes() == before
 
@@ -233,7 +235,7 @@ def test_attachment_names_and_hidden_ocr_fonts():
 def test_scan_keeps_readings_of_a_failed_file(tmp_path, model, monkeypatch):
     monkeypatch.setattr(scan.shutil, "which", lambda _: "/bin/true")
     make_pdf(tmp_path / "in/a.pdf", pages=3)
-    model.reply = lambda n: GOOD if n != 3 else OSError("down")
+    model.reply = lambda n: GOOD if n not in (3, 4) else OSError("down")
     assert scan.run_scan(tmp_path / "in", tmp_path / "bak")["files"][0]["action"] == "failed"
     model.reply, model.calls = GOOD, 0
     assert scan.run_scan(tmp_path / "in", tmp_path / "bak")["files"][0]["action"] == "replaced"
@@ -253,11 +255,11 @@ def test_a_new_version_retries_a_kept_file_without_reading_it_again(tmp_path, mo
     assert not (tmp_path / "bak/.pdfua-work").exists()
 
 
-def test_a_short_hidden_sentence_is_listed(tmp_path, model):
+def test_a_short_hidden_sentence_is_read(tmp_path, model):
     model.reply = json.dumps({"elements": json.loads(GOOD)["elements"][:2] + [
         {"role": "Artifact", "kind": "other", "text": LINES[2], "bbox": [100, 130, 900, 155]}]})
     st = jobs.process(make_pdf(tmp_path / "a.pdf"), tmp_path / "out")
-    assert any("penalty is 500 dollars" in n for n in st["notes"])
+    assert st["problems"] == [] and LINES[2] in _heard(tmp_path / "out" / "a.pdf")
 
 
 def _marks(path):

@@ -38,6 +38,9 @@ IMPROVED = [
     ("0.3.3", "letters of older Mac-made files that could show as a box are drawn; words a hidden space had split are whole", lambda r: True),
     ("0.3.5", "statements and captions taken for decoration are read; names printed inside a letterhead's picture are said with it", lambda r: True),
     ("0.3.5", "check marks, crosses and boxes of a missing symbol font are drawn and read; pages of scanned charts give each chart its own place", lambda r: True),
+    ("0.3.6", "every printed word is checked against what is read; faint, drawn and letter-by-letter text is read; text in fonts that claim very tall letters is in order", lambda r: True),
+    ("0.3.6", "a page that was not read well is read once more before the file is given up", lambda r: True),
+    ("0.3.6", "text in Cyrillic, Korean and other scripts is matched to its place", lambda r: True),
 ]
 
 

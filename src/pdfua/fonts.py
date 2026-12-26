@@ -8,6 +8,7 @@ Provides:
 from __future__ import annotations
 
 import io
+import functools
 import logging
 import re
 import subprocess
@@ -200,7 +201,7 @@ def has_look_alike(base_font: str) -> bool:
 
 def is_symbol_font(base_font: str) -> bool:
     """Symbol, Wingdings and the like: their codes are not letters, so embedding a copy by letter
-    would swap or lose the marks on the page. They are left as they are."""
+    would swap or lose the marks on the page. They go code by code instead."""
     n = _key(base_font)
     return any(k in n for k in ("symbol", "dingbat", "wingding", "webding"))
 
@@ -212,6 +213,12 @@ def _symbol_only(path: Path, face: int) -> bool:
     return (3, 0) in ids and (3, 1) not in ids
 
 
+def _may_embed(t) -> bool:
+    """The font's own license flag allows it: neither restricted nor bitmaps only."""
+    fs = t["OS/2"].fsType if "OS/2" in t else 0
+    return not ((fs & 0x0002 and not fs & 0x000C) or fs & 0x0200)
+
+
 def installed_font_bytes(path: Path, face: int, unicodes: set[int]) -> bytes | None:
     """The face as standalone TrueType bytes, subset to the characters used, if its own
     embedding permission (OS/2 fsType) allows. None when embedding is restricted."""
@@ -221,7 +228,7 @@ def installed_font_bytes(path: Path, face: int, unicodes: set[int]) -> bytes | N
     from fontTools.ttLib import TTCollection, TTFont
     t = TTCollection(str(path)).fonts[face] if path.suffix.lower() == ".ttc" else TTFont(str(path))
     fs = t["OS/2"].fsType if "OS/2" in t else 0
-    if (fs & 0x0002 and not fs & 0x000C) or fs & 0x0200:  # restricted, or bitmap-only embedding
+    if not _may_embed(t):
         return None
     if "glyf" not in t:  # CFF-flavoured OpenType: not a FontFile2 TrueType program
         return None
@@ -285,125 +292,233 @@ def _used_unicodes(font: Any) -> set[int]:
     return {ord(u[0]) for c in range(first, last + 1) if (u := _drawn_as(c, *how))}
 
 
-# Zapf Dingbats code -> (character, width), for the marks drawn below
-_MARKS = {0x33: ("\u2713", 755), 0x34: ("\u2714", 846), 0x35: ("\u2715", 762), 0x36: ("\u2716", 761), 0x37: ("\u2717", 571),
-          0x38: ("\u2718", 677), 0x6C: ("\u25cf", 791), 0x6E: ("\u25a0", 761), 0x6F: ("\u274f", 762), 0x70: ("\u2750", 762),
-          0x71: ("\u2751", 759), 0x72: ("\u2752", 759), 0x75: ("\u25c6", 788)}
+# ---------------------------------------------------------------------------
+# Symbol fonts: their codes are not letters, so they go code by code
+# ---------------------------------------------------------------------------
+
+_SIGNS = {"registerserif": "\u00ae", "registersans": "\u00ae", "copyrightserif": "\u00a9", "copyrightsans": "\u00a9",
+          "trademarkserif": "\u2122", "trademarksans": "\u2122"}
 
 
-def _mark_shape(char: str, w: int):
-    """The outline of a mark: check, cross, dot, square or box, 1000 units to the em."""
-    from fontTools.pens.ttGlyphPen import TTGlyphPen
-    pen = TTGlyphPen(None)
+def _open_symbols(base_font: str):
+    """(font data, glyph name -> width, code -> glyph name, glyph name -> character) of the open font that
+    comes with pdfua for Zapf Dingbats and Symbol, whose widths are the same; None for other fonts."""
+    k = re.sub(r"(bold|italic|oblique|regular)+$", "", _key(_normalize_font_name(base_font)))
+    which = "dingbats" if "dingbat" in k else "symbol" if k in ("symbol", "symbolmt", "symbolps", "symbolstd") else None
+    return _open_symbol_font(which) if which else None
 
-    def poly(*pts):
-        pen.moveTo(pts[0])
-        for p in pts[1:]:
-            pen.lineTo(p)
-        pen.closePath()
-    r = w - 35  # the right edge
-    if char == "\u2713":
-        poly((35, 270), (110, 320), (270, 130), (r - 60, 692), (r, 655), (285, 0))
-    elif char == "\u2714":
-        poly((35, 290), (150, 385), (300, 215), (r - 95, 692), (r, 610), (315, 0))
-    elif char in "\u2715\u2716\u2717\u2718":
-        t = 110 if char in "\u2716\u2718" else 55  # half as thick as a stroke, along the edge
-        x0, x1, y0, y1 = 35, r, 0, 692
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        k = t * (y1 - y0) / (x1 - x0)
-        poly(*[(round(x), round(y)) for x, y in (
-            (x0, y1 - k), (x0 + t, y1), (cx, cy + k), (x1 - t, y1), (x1, y1 - k), (cx + t, cy),
-            (x1, y0 + k), (x1 - t, y0), (cx, cy - k), (x0 + t, y0), (x0, y0 + k), (cx - t, cy))])
-    elif char == "\u25cf":
-        q = (w - 70) // 2
-        d = round(q * 0.4142)
-        pen.qCurveTo(*((w // 2 + x, 346 + y) for x, y in (
-            (q, -d), (d, -q), (-d, -q), (-q, -d), (-q, d), (-d, q), (d, q), (q, d))), None)
-        pen.closePath()
-    elif char == "\u25a0":
-        poly((35, -14), (35, 677), (r, 677), (r, -14))
-    elif char == "\u25c6":
-        poly((35, 346), (w // 2, 692), (r, 346), (w // 2, 0))
-    else:  # a box with a shadow to the lower or the upper right
-        up, a = char in "\u2750\u2752", 90
-        y0, y1 = (-14, 677 - a) if up else (-14 + a, 677)
-        x1 = r - a
-        poly((35, y0), (35, y1), (x1, y1), (x1, y0))
-        poly((75, y0 + 40), (x1 - 40, y0 + 40), (x1 - 40, y1 - 40), (75, y1 - 40))
-        if up:
-            poly((35 + a, y1), (35 + a, y1 + a), (r, y1 + a), (r, y0 + a), (x1, y0 + a), (x1, y1))
+
+@functools.lru_cache
+def _open_symbol_font(which: str):
+    import io
+
+    from fontTools.agl import toUnicode
+    from fontTools.cffLib import CFFFontSet
+    from fontTools.pens.basePen import NullPen
+    from pypdf._codecs.symbol import _symbol_encoding
+    from pypdf._codecs.zapfding import _zapfding_encoding
+    data = (Path(__file__).parent / "symbols" / f"{which}.cff").read_bytes()
+    cff = CFFFontSet()
+    cff.decompile(io.BytesIO(data), None)
+    glyphs, widths, says = cff[0].CharStrings, {}, {}
+    for n in glyphs.keys():
+        glyphs[n].draw(NullPen())
+        widths[n] = round(glyphs[n].width)
+        says[n] = toUnicode(n, isZapfDingbats=which == "dingbats")
+    by_char = {}
+    for n, u in says.items():
+        by_char.setdefault(u, n)
+    by_char["\u03bc"] = "mu"  # (its name stands for the micro sign)
+    table = _zapfding_encoding if which == "dingbats" else _symbol_encoding
+    codes = {c: by_char[u] for c, u in enumerate(table) if c >= 32 and u and u in by_char}
+    return data, widths, codes, {**says, **_SIGNS}
+
+
+def _widths_agree(font: Any, widths: dict[int, float], slack=15) -> bool:
+    """The widths the PDF gives for these codes are the font's own, so nothing on the page moves."""
+    given = font.get("/Widths")
+    if given is None:
+        return True
+    given, first = given.get_object(), int(font.get("/FirstChar", 0) or 0)
+    return all(0 <= c - first < len(given) and abs(float(given[c - first].get_object()) - w) <= slack for c, w in widths.items())
+
+
+def _put_symbols(font: Any, writer: Any, data: bytes, kind: str, widths: dict[int, float], box, says: dict[int, str]) -> None:
+    stream = DecodedStreamObject()
+    stream.set_data(data)
+    if kind == "/FontFile3":
+        stream[NameObject("/Subtype")] = NameObject("/Type1C")
+    else:
+        stream[NameObject("/Length1")] = NumberObject(len(data))
+    name = NameObject("/" + str(font.get("/BaseFont", "")).lstrip("/"))
+    font[NameObject("/FontDescriptor")] = writer._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/FontDescriptor"), NameObject("/FontName"): name, NameObject("/Flags"): NumberObject(4),
+        NameObject("/FontBBox"): ArrayObject([NumberObject(round(v)) for v in box]), NameObject("/ItalicAngle"): NumberObject(0),
+        NameObject("/Ascent"): NumberObject(round(box[3])), NameObject("/Descent"): NumberObject(round(box[1])),
+        NameObject("/CapHeight"): NumberObject(700), NameObject("/StemV"): NumberObject(90), NameObject(kind): writer._add_object(stream)}))
+    first, last = min(widths), max(widths)
+    font[NameObject("/Subtype")] = NameObject("/Type1" if kind == "/FontFile3" else "/TrueType")
+    font[NameObject("/FirstChar")], font[NameObject("/LastChar")] = NumberObject(first), NumberObject(last)
+    font[NameObject("/Widths")] = ArrayObject([FloatObject(widths.get(c, 0)) for c in range(first, last + 1)])
+    if says and font.get("/ToUnicode") is None:
+        cmap = DecodedStreamObject()
+        pairs = "\n".join(f"<{c:02X}> <{u.encode('utf-16-be').hex().upper()}>" for c, u in sorted(says.items()))
+        cmap.set_data(("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Symbols def\n/CMapType 2 def\n"
+                       "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+                       f"{len(says)} beginbfchar\n{pairs}\nendbfchar\nendcmap\nend\nend").encode())
+        font[NameObject("/ToUnicode")] = writer._add_object(cmap)
+
+
+def _embed_open_symbols(font: Any, writer: Any, base_font: str, codes: set[int]) -> bool:
+    """Zapf Dingbats and Symbol: the open font of the same design goes in. False when it lacks a mark."""
+    got = _open_symbols(base_font)
+    if not got or not codes:
+        return False
+    data, wide, table, says = got
+    enc = font.get("/Encoding")
+    enc = enc.get_object() if hasattr(enc, "get_object") else enc
+    names, code = dict(table), 0
+    for v in (enc.get("/Differences") or []) if hasattr(enc, "get") else []:
+        v = v.get_object()
+        if isinstance(v, NameObject):
+            names[code] = str(v).lstrip("/")
+            code += 1
         else:
-            poly((35 + a, y0), (x1, y0), (x1, y1 - a), (r, y1 - a), (r, y0 - a), (35 + a, y0 - a))
-    return pen.glyph()
+            code = int(v)
+    if not all(names.get(c) in wide for c in codes):
+        return False
+    widths = {c: wide[names[c]] for c in codes}
+    if not _widths_agree(font, widths):
+        return False
+    diffs = [x for c in sorted(codes) for x in (NumberObject(c), NameObject("/" + names[c]))]
+    font[NameObject("/Encoding")] = DictionaryObject({NameObject("/Type"): NameObject("/Encoding"), NameObject("/Differences"): ArrayObject(diffs)})
+    _put_symbols(font, writer, data, "/FontFile3", widths, (-180, -293, 1090, 1010), {c: says[names[c]] for c in codes if says.get(names[c])})
+    return True
 
 
-def marks_font(codes: set[int]) -> bytes | None:
-    """A small font of our own with the check marks and boxes of Zapf Dingbats that a file draws, since
-    that font may not be passed on. None when the file draws another of its symbols."""
+def _embed_installed_symbols(font: Any, writer: Any, base_font: str, codes: set[int]) -> bool:
+    """Wingdings and the like: this computer's own font goes in, with the marks the file draws, when its
+    license flag allows it. False when it is not there or lacks a mark."""
+    import io
+
+    from fontTools import subset
+    from fontTools.ttLib import TTCollection, TTFont
+    hit = find_installed(base_font) or find_installed(re.sub(r"-?regular$", "", _normalize_font_name(base_font)))
+    enc = font.get("/Encoding")
+    if hit is None or not codes or hasattr(enc.get_object() if hasattr(enc, "get_object") else enc, "get"):
+        return False  # (an encoding of its own gives its codes another meaning)
+    path, face = hit
+    t = TTCollection(str(path)).fonts[face] if path.suffix.lower() == ".ttc" else TTFont(str(path))
+    if not _may_embed(t) or "glyf" not in t:
+        return False
+    own = next((dict(x.cmap) for x in t["cmap"].tables if (x.platformID, x.platEncID) == (3, 0)), {})
+    at = {c: next((u for u in (0xF000 + c, c) if u in own), None) for c in codes}
+    if None in at.values():
+        return False
+    em = t["head"].unitsPerEm
+    widths = {c: round(t["hmtx"][own[u]][0] * 1000 / em, 1) for c, u in at.items()}
+    if not _widths_agree(font, widths):
+        return False
+    if not t["OS/2"].fsType & 0x0100:
+        opts = subset.Options()
+        opts.name_IDs = ["*"]
+        opts.symbol_cmap = opts.notdef_outline = True
+        sub = subset.Subsetter(opts)
+        sub.populate(unicodes=set(at.values()))
+        sub.subset(t)
+    t["cmap"].tables = [x for x in t["cmap"].tables if (x.platformID, x.platEncID) == (3, 0)]  # a symbolic font has this one only
+    out = io.BytesIO()
+    t.save(out)
+    h = t["head"]
+    if enc is not None:
+        del font["/Encoding"]
+    _put_symbols(font, writer, out.getvalue(), "/FontFile2", widths, [v * 1000 / em for v in (h.xMin, h.yMin, h.xMax, h.yMax)], {})
+    return True
+
+
+# Code 39: five bars and the four gaps between them for each character, narrow (n) or wide (w)
+CODE39 = dict(zip("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%*", (
+    "nnnwwnwnn wnnwnnnnw nnwwnnnnw wnwwnnnnn nnnwwnnnw wnnwwnnnn nnwwwnnnn nnnwnnwnw wnnwnnwnn nnwwnnwnn "
+    "wnnnnwnnw nnwnnwnnw wnwnnwnnn nnnnwwnnw wnnnwwnnn nnwnwwnnn nnnnnwwnw wnnnnwwnn nnwnnwwnn nnnnwwwnn "
+    "wnnnnnnww nnwnnnnww wnwnnnnwn nnnnwnnww wnnnwnnwn nnwnwnnwn nnnnnnwww wnnnnnwwn nnwnnnwwn nnnnwnwwn "
+    "wwnnnnnnw nwwnnnnnw wwwnnnnnn nwnnwnnnw wwnnwnnnn nwwnwnnnn nwnnnnwnw wwnnnnwnn nwwnnnwnn nwnwnwnnn "
+    "nwnwnnnwn nwnnnwnwn nnnwnwnwn nwnnwnwnn").split()))
+
+
+def is_code39(base_font: str) -> bool:
+    """Barcode fonts whose letters are Code 39 characters. Not "extended" ones, where a small letter is two."""
+    n = _key(_normalize_font_name(base_font))
+    return bool(re.search(r"3of9|c(ode)?39(?!\d)|barcode39(?!\d)", n)) and not re.search(r"ext|full|ascii", n)
+
+
+def _embed_code39(font: Any, writer: Any, codes: set[int]) -> bool:
+    """A Code 39 barcode is bars of two widths, so it can be drawn from the text. Only when every character
+    is one of the code's and the file gives them all one width, as the code does; else False."""
     import io
 
     from fontTools.fontBuilder import FontBuilder
     from fontTools.pens.ttGlyphPen import TTGlyphPen
-    codes = codes - {32}
-    if not codes or not codes <= set(_MARKS):
-        return None
-    names = {c: f"mark{c}" for c in sorted(codes)}
-    fb = FontBuilder(1000, isTTF=True)
-    fb.setupGlyphOrder([".notdef", "space", *names.values()])
-    fb.setupCharacterMap({0xF020: "space", **{0xF000 + c: n for c, n in names.items()}})
-    empty = TTGlyphPen(None).glyph()
-    fb.setupGlyf({".notdef": empty, "space": empty, **{n: _mark_shape(*_MARKS[c]) for c, n in names.items()}})
-    fb.setupHorizontalMetrics({".notdef": (278, 0), "space": (278, 0), **{n: (_MARKS[c][1], 35) for c, n in names.items()}})
-    fb.setupHorizontalHeader(ascent=820, descent=-143)
-    fb.setupNameTable({"familyName": "Marks", "styleName": "Regular", "psName": "Marks"})
-    fb.setupOS2(sTypoAscender=820, sTypoDescender=-143, fsType=0)
+    enc = font.get("/Encoding")
+    enc = enc.get_object() if hasattr(enc, "get_object") else enc
+    given = font.get("/Widths")
+    says = {c: chr(c) for c in codes}
+    if not codes or given is None or hasattr(enc, "get") or not all(t.upper() in CODE39 for t in says.values()):
+        return False
+    given, first = [float(w.get_object()) for w in given.get_object()], int(font.get("/FirstChar", 0) or 0)
+    if not all(0 <= c - first < len(given) for c in codes):
+        return False
+    wide = {given[c - first] for c in codes}
+    if min(wide) <= 0 or max(wide) - min(wide) > 2:
+        return False
+    advance = min(wide)
+    fd = font.get("/FontDescriptor")
+    fd = fd.get_object() if hasattr(fd, "get_object") else fd
+    high = min(1000, max(400, float(fd.get("/Ascent", 0) or 0) if hasattr(fd, "get") else 0) or 700)
+    em = 4000  # fine enough for bars of even width
+    one = advance * em / 1000 / 16  # six narrow, three wide of three each, and the gap to the next character
+    names = {c: f"c{c}" for c in sorted(codes)}
+    glyphs = {".notdef": TTGlyphPen(None).glyph()}
+    for c, name in names.items():
+        pen, x = TTGlyphPen(None), one / 2
+        for k, w in enumerate(CODE39[says[c].upper()]):
+            to = x + one * (3 if w == "w" else 1)
+            if k % 2 == 0:
+                a, b, top = round(x), round(to), round(high * em / 1000)
+                for n, at in enumerate(((a, 0), (a, top), (b, top), (b, 0))):
+                    (pen.lineTo if n else pen.moveTo)(at)
+                pen.closePath()
+            x = to
+        glyphs[name] = pen.glyph()
+    fb = FontBuilder(em, isTTF=True)
+    fb.setupGlyphOrder(list(glyphs))
+    fb.setupCharacterMap({0xF000 + c: n for c, n in names.items()})
+    fb.setupGlyf(glyphs)
+    fb.setupHorizontalMetrics({n: (round(advance * em / 1000), round(one / 2)) for n in glyphs})
+    fb.setupHorizontalHeader(ascent=round(high * em / 1000), descent=0)
+    fb.setupNameTable({"familyName": "Code 39", "styleName": "Regular"})
+    fb.setupOS2()
     fb.setupPost()
-    for t in fb.font["cmap"].tables:  # a symbolic font: one table, for (3,0)
+    for t in fb.font["cmap"].tables:
         t.platformID, t.platEncID = 3, 0
     fb.font["cmap"].tables = fb.font["cmap"].tables[:1]
     out = io.BytesIO()
-    fb.save(out)
-    return out.getvalue()
-
-
-def _embed_marks(font: Any, writer: Any, codes: set[int]) -> bool:
-    if font.get("/Encoding") is not None or font.get("/Widths") is not None:
-        return False  # not the plain built-in font: its codes may mean something else
-    data = marks_font(codes)
-    if data is None:
-        return False
-    stream = DecodedStreamObject()
-    stream.set_data(data)
-    stream[NameObject("/Length1")] = NumberObject(len(data))
-    first, last = min(codes), max(codes)
-    name = NameObject("/ZapfDingbats")
-    font[NameObject("/FontDescriptor")] = writer._add_object(DictionaryObject({
-        NameObject("/Type"): NameObject("/FontDescriptor"), NameObject("/FontName"): name, NameObject("/Flags"): NumberObject(4),
-        NameObject("/FontBBox"): ArrayObject([NumberObject(v) for v in (0, -143, 1000, 820)]), NameObject("/ItalicAngle"): NumberObject(0),
-        NameObject("/Ascent"): NumberObject(820), NameObject("/Descent"): NumberObject(-143), NameObject("/CapHeight"): NumberObject(692),
-        NameObject("/StemV"): NumberObject(90), NameObject("/FontFile2"): writer._add_object(stream)}))
-    font[NameObject("/Subtype")] = NameObject("/TrueType")
-    font[NameObject("/BaseFont")] = name
-    font[NameObject("/FirstChar")], font[NameObject("/LastChar")] = NumberObject(first), NumberObject(last)
-    font[NameObject("/Widths")] = ArrayObject([NumberObject(278 if c == 32 else _MARKS[c][1] if c in codes else 0) for c in range(first, last + 1)])
-    says = DecodedStreamObject()
-    pairs = "\n".join(f"<{c:02X}> <{ord(' ' if c == 32 else _MARKS[c][0]):04X}>" for c in sorted(codes))
-    says.set_data(("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Marks def\n/CMapType 2 def\n"
-                   "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
-                   f"{len(codes)} beginbfchar\n{pairs}\nendbfchar\nendcmap\nend\nend").encode())
-    font[NameObject("/ToUnicode")] = writer._add_object(says)
+    fb.font.save(out)
+    if enc is not None:
+        del font["/Encoding"]
+    _put_symbols(font, writer, out.getvalue(), "/FontFile2", {c: advance for c in codes}, (0, 0, advance, high), says)
     return True
 
 
-def _drawn_codes(pdf: Any, wanted: str) -> set[int]:
-    """The codes that pages and the drawings on them show in simple fonts whose name holds `wanted`."""
+def _drawn_symbols(pdf: Any) -> dict[str, set[int]]:
+    """The codes that pages and the drawings on them show in simple symbol fonts, by font name."""
     import pikepdf
-    codes: set[int] = set()
+    codes: dict[str, set[int]] = {}
     seen = set()
 
     def walk(at, res):
         fonts = (res or {}).get("/Font") or {}
-        mine = {k for k, f in fonts.items() if wanted in str(f.get("/BaseFont", "")) and f.get("/Subtype") != "/Type0"}
+        mine = {k: str(f.get("/BaseFont", "")).lstrip("/") for k, f in fonts.items()
+                if (is_symbol_font(b := str(f.get("/BaseFont", ""))) or is_code39(b)) and f.get("/Subtype") != "/Type0"}
         forms = [x for x in ((res or {}).get("/XObject") or {}).values() if x.get("/Subtype") == "/Form"]
         if mine:
             cur, stack = None, []
@@ -418,7 +533,7 @@ def _drawn_codes(pdf: Any, wanted: str) -> set[int]:
                 elif n in ("Tj", "TJ", "'", '"') and cur in mine:
                     for v in o[0] if n == "TJ" else o[-1:]:
                         if isinstance(v, pikepdf.String):
-                            codes.update(bytes(v))
+                            codes.setdefault(mine[cur], set()).update(bytes(v))
         for x in forms:
             if x.objgen not in seen:
                 seen.add(x.objgen)
@@ -874,6 +989,48 @@ def _cid_widths(cid_font: Any) -> dict[int, float]:
     return out
 
 
+def fit_cid_programs(pdf: Any, used: Any) -> int:
+    """PDF/UA 7.21.5: where the widths a file gives a composite font differ from those in the embedded font,
+    the font takes the file's, which place the letters: nothing on the page moves. used: (font, codes drawn).
+    Returns fonts changed."""
+    import io
+
+    import pikepdf
+    from fontTools.ttLib import TTFont
+    changed = 0
+    for font, codes in used:
+        try:
+            own = font.DescendantFonts[0]
+            desc = own.get("/FontDescriptor")
+            if desc is None or "/FontFile2" not in desc or str(own.get("/CIDToGIDMap", "/Identity")) != "/Identity":
+                continue
+            given, rest = {}, float(own.get("/DW", 1000))
+            w, i = list(own.get("/W") or []), 0
+            while i + 1 < len(w):
+                if hasattr(w[i + 1], "__iter__"):
+                    given.update({int(w[i]) + k: float(v) for k, v in enumerate(w[i + 1])})
+                    i += 2
+                else:
+                    given.update(dict.fromkeys(range(int(w[i]), int(w[i + 1]) + 1), float(w[i + 2])))
+                    i += 3
+            tt = TTFont(io.BytesIO(desc.FontFile2.read_bytes()))
+            em, names, hmtx = tt["head"].unitsPerEm, tt.getGlyphOrder(), tt["hmtx"]
+            off = [c for c in codes if c < len(names) and abs(hmtx[names[c]][0] * 1000 / em - given.get(c, rest)) > 1]
+            if not off:
+                continue
+            for c in off:
+                hmtx[names[c]] = (round(given.get(c, rest) * em / 1000), hmtx[names[c]][1])
+            out = io.BytesIO()
+            tt.save(out)
+            fresh = pdf.make_indirect(pikepdf.Dictionary({k: v for k, v in desc.items()}))
+            fresh.FontFile2 = pdf.make_stream(out.getvalue(), Length1=len(out.getvalue()))
+            own.FontDescriptor = fresh  # (another font may use the same program with other widths)
+            changed += 1
+        except Exception as exc:  # noqa: BLE001 - the font stays as it was, and veraPDF will say so
+            log.warning("Cannot fit the widths of %s: %s", font.get("/BaseFont"), exc)
+    return changed
+
+
 def _glyph_numbers_fit(tt: Any, cid_font: Any, used: set[int]) -> bool:
     """Whether the codes used can be taken as glyph numbers of this font: every one of them exists
     there, stands for a character, and is as wide as the PDF says."""
@@ -1060,34 +1217,20 @@ def _fix_type0_cid_font(
 
 
 def _parse_tounicode_cmap(data: bytes) -> dict[int, int]:
-    """Parse a ToUnicode CMap stream to extract CID → Unicode mappings."""
-    import re
-
+    """Parse a ToUnicode CMap stream to extract CID → Unicode mappings, however its entries are laid out."""
     text = data.decode("latin-1", errors="replace")
     result: dict[int, int] = {}
-
-    # Parse beginbfchar ... endbfchar sections
-    for match in re.finditer(r"beginbfchar\s*\n(.*?)endbfchar", text, re.DOTALL):
-        for line in match.group(1).strip().splitlines():
-            line = line.strip()
-            parts = re.findall(r"<([0-9a-fA-F]+)>", line)
-            if len(parts) >= 2:
-                cid = int(parts[0], 16)
-                unicode_cp = int(parts[1], 16)
-                result[cid] = unicode_cp
-
-    # Parse beginbfrange ... endbfrange sections
-    for match in re.finditer(r"beginbfrange\s*\n(.*?)endbfrange", text, re.DOTALL):
-        for line in match.group(1).strip().splitlines():
-            line = line.strip()
-            parts = re.findall(r"<([0-9a-fA-F]+)>", line)
-            if len(parts) >= 3:
-                cid_start = int(parts[0], 16)
-                cid_end = int(parts[1], 16)
-                unicode_start = int(parts[2], 16)
-                for i, cid in enumerate(range(cid_start, cid_end + 1)):
-                    result[cid] = unicode_start + i
-
+    code = r"<\s*([0-9a-fA-F]+)\s*>\s*"
+    for section in re.finditer(r"beginbfchar(.*?)endbfchar", text, re.DOTALL):
+        for m in re.finditer(code + code, section[1]):
+            result[int(m[1], 16)] = int(m[2], 16)
+    for section in re.finditer(r"beginbfrange(.*?)endbfrange", text, re.DOTALL):
+        for m in re.finditer(code + code + r"(?:" + code + r"|\[(.*?)\])", section[1], re.DOTALL):
+            first, last = int(m[1], 16), min(int(m[2], 16), 0xFFFF)
+            if m[3]:
+                result.update({c: int(m[3], 16) + c - first for c in range(first, last + 1)})
+            else:
+                result.update(zip(range(first, last + 1), (int(x, 16) for x in re.findall(r"<\s*([0-9a-fA-F]+)\s*>", m[4]))))
     return result
 
 
@@ -1206,8 +1349,15 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
             font_bytes = None
             font_path = Path("installed.ttf")
             if is_symbol_font(base_font):
-                if "dingbats" in _key(base_font) and mode == "substitute" and _embed_marks(font, writer, (used or {}).get("(marks)", set())):
-                    detail_log.append({"base_font": base_font, "action": "embedded", "substitute": "marks"})
+                codes = ((used or {}).get("(symbols)") or {}).get(base_font, set())
+                try:
+                    done_as = "embedded" if mode == "substitute" and _embed_open_symbols(font, writer, base_font, codes) else \
+                        "embedded-installed" if mode in ("substitute", "installed") and _embed_installed_symbols(font, writer, base_font, codes) else None
+                except Exception as exc:
+                    log.warning("Cannot embed %r: %s", base_font, exc)
+                    done_as = None
+                if done_as:
+                    detail_log.append({"base_font": base_font, "action": done_as, "substitute": "symbols"})
                     substituted += 1
                     continue
                 detail_log.append({"base_font": base_font, "action": "left-unembedded", "reason": "symbol font"})
@@ -1233,6 +1383,14 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
                                    "reason": "not installed"})
                 failed += 1
                 continue
+            if font_bytes is None and is_code39(base_font):
+                try:
+                    if _embed_code39(font, writer, ((used or {}).get("(symbols)") or {}).get(base_font, set())):
+                        detail_log.append({"base_font": base_font, "action": "embedded", "substitute": "Code 39"})
+                        substituted += 1
+                        continue
+                except Exception as exc:
+                    log.warning("Cannot draw %r: %s", base_font, exc)
             if font_bytes is None:
                 # an open Liberation look-alike (never a system font via fc-match)
                 if not has_look_alike(base_font) or (flags & 4 and not flags & 32):
@@ -1362,7 +1520,7 @@ def embed_fonts(
     with pikepdf.open(input_pdf) as pdf:
         for f, codes in _used_cids(pdf):
             used.setdefault(str(f.get("/BaseFont", "")).lstrip("/"), set()).update(codes)
-        used["(marks)"] = _drawn_codes(pdf, "Dingbats")
+        used["(symbols)"] = _drawn_symbols(pdf)
     stats = embed_fonts_in_writer(writer, used)
 
     if stats["fonts_substituted"] > 0:

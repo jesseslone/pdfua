@@ -44,6 +44,20 @@ def test_a_graphic_blended_as_a_whole_stays_whole(tmp_path):
         assert unwrap_text_forms(pdf) == 0
 
 
+def test_pale_text_on_its_own_is_unwrapped_and_stays_pale(tmp_path):
+    """See-through text alone in a graphic looks the same line by line; over a background of its own it would not."""
+    _pdf(tmp_path / "a.pdf", group=True, gs=Dictionary(ca=0.4, CA=0.4, BM=Name.Normal))
+    with pikepdf.open(tmp_path / "a.pdf", allow_overwriting_input=True) as pdf:
+        form = pdf.pages[0].Resources.XObject.Fm0
+        form.write(b"BT 0 0.2 0.6 rg /GS0 gs /F1 24 Tf 10 50 Td (Llame hoy) Tj 0 -30 Td (Gracias) Tj ET")
+        form.Resources.ExtGState = Dictionary(GS0=Dictionary(ca=1, CA=1, BM=Name.Normal, SMask=Name("/None")))
+        pdf.save(tmp_path / "a.pdf")
+        assert unwrap_text_forms(pdf) == 1
+        pdf.save(tmp_path / "b.pdf")
+    with pdfpage.open_pdf(tmp_path / "a.pdf") as a, pdfpage.open_pdf(tmp_path / "b.pdf") as b:
+        assert a[0].png(dpi=100) == b[0].png(dpi=100)
+
+
 def test_a_text_operator_is_cut_where_a_link_ends():
     from pdfua.tag import _cut_at_links
     parts = _cut_at_links([pikepdf.String("see the guide now")], False, lambda x: 0 if 40 <= x <= 130 else None,

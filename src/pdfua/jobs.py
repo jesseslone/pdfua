@@ -3,6 +3,7 @@ command line and the local web page."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -55,6 +56,12 @@ LOSS = {"signed": "the original is digitally signed; the new copy is not",
         "restricted": "the original restricts printing or editing; the new copy does not"}
 
 
+def too_many(unread) -> bool:
+    """Whether what is printed and not read, [(page, words)], is worth stopping for: a number or a handful of
+    words on a page is, a word or two is only listed."""
+    return any(sum(c.isdigit() for c in t) >= 4 or sum(len(u.split()) for q, u in unread if q == p) >= 5 for p, t in unread)
+
+
 def problems(st, min_tagged=0.9):
     """Why a document needs a person before it is used, beyond the checks every document needs.
     veraPDF cannot see these: a file whose text is all hidden still passes it."""
@@ -64,7 +71,8 @@ def problems(st, min_tagged=0.9):
     if s.get("pages_hidden_text"):
         out.append(f"text on {_page_list(s['pages_hidden_text'])} was taken for a header, footer or decoration "
                    "and is hidden from screen readers; check that it is")
-    if lost := s.get("words_not_heard"):
+    unread = s.get("words_lost") or []
+    if lost := [*(s.get("words_not_heard") or []), *(unread if too_many(unread) else [])]:
         out.append("words on the page that a screen reader does not get: " + "; ".join(
             f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in lost[:3]) + (f"; and {len(lost) - 3} more" if len(lost) > 3 else ""))
     if s.get("letters_not_written", 0) > 20:
@@ -115,16 +123,76 @@ def _review_headings(pdf, pages_dir, st):
         return False
 
 
+def _to_read_again(st) -> list:
+    """The pages (from 1) another reading may mend what is wrong on; [] when none can. A page whose text was
+    not read, or a table or list put together wrongly, comes from the reading. A missing font does not."""
+    s, pages = st.get("stats") or {}, st.get("pages") or 0
+    if st["stage"] == "failed":  # pages without an answer; when there was none for any page, the server is down
+        return sorted(st["unread"]) if len(st["unread"]) < pages else []
+    every = list(range(1, pages + 1))
+    if st.get("verapdf") == "FAIL":
+        rules = st.get("rules") or []
+        return every if rules and all(re.match(r"7\.(2|4|5)(\.|-)", r) for r in rules) else []
+    if not st["problems"]:
+        return []
+    named = {*(s.get("pages_empty") or []), *(s.get("pages_hidden_text") or []), *(st.get("partial") or []),
+             *(p for k in ("words_not_heard", "words_lost") for p, _ in s.get(k) or [])}
+    if named:
+        return sorted(named & set(every))
+    cov = coverage(s)
+    return every if cov is not None and cov < 0.9 else []
+
+
+def _worth(st) -> tuple:
+    """To compare two tries at a file: higher is better."""
+    return (st["stage"] == "done", st.get("verapdf") != "FAIL", not st["problems"], coverage(st.get("stats") or {}) or 0,
+            -len((st.get("stats") or {}).get("words_lost") or []))
+
+
 def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
-    """Read, tag and validate one PDF. on_update(state) is called with a dict:
+    """Read, tag and validate one PDF; pages that did not come out well are read once more and the better
+    result is kept. on_update(state) is called with a dict:
     name, stage, page, pages, pages_done, secs, and at the end dest, verapdf, stats, error."""
+    began, cb = time.time(), on_update or (lambda s: None)
+
+    def told(s):  # an end is told once, when there is no other try to come
+        s["secs"] = time.time() - began
+        if s["stage"] not in ("done", "failed"):
+            cb(s)
+
+    st = _process(pdf, out, lang, validate, told)
+    if again := _to_read_again(st):
+        pages_dir, first = out / "pages", out / "first-try"
+        shutil.rmtree(first, ignore_errors=True)
+        shutil.copytree(pages_dir, first / "pages")
+        if st["dest"]:
+            shutil.copy2(st["dest"], first / "result.pdf")
+        for n in again:
+            (pages_dir / f"{pdf.stem}_p{n}.json").unlink(missing_ok=True)
+        new = _process(pdf, out, lang, validate, told)
+        if _worth(new) > _worth(st):
+            new["read_again"] = again
+            st = new
+        else:
+            shutil.rmtree(pages_dir)
+            shutil.move(first / "pages", pages_dir)
+            if st["dest"]:
+                shutil.copy2(first / "result.pdf", st["dest"])
+        shutil.rmtree(first, ignore_errors=True)
+    st["secs"] = time.time() - began
+    cb(st)
+    return st
+
+
+def _process(pdf, out, lang, validate, on_update):
+    """One try at a file."""
     from . import run_vlm, tag
 
     pages_dir = out / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
     st = {"name": pdf.name, "stage": "reading", "page": 0, "pages": 0, "pages_done": 0,
           "started": time.time(), "secs": 0.0, "dest": None, "verapdf": None, "rules": [],
-          "stats": {}, "error": None, "partial": [], "problems": [], "notes": [], "page_secs": [], "page_status": []}
+          "stats": {}, "error": None, "unread": [], "partial": [], "problems": [], "notes": [], "page_secs": [], "page_status": []}
     cb = on_update or (lambda s: None)
 
     def push(s):
@@ -157,6 +225,7 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
         st["notes"] = [LOSS[k] for k in protection(pdf)]
         got = run_vlm.run_doc(pdf, os.environ.get("PDFUA_PROMPT_VARIANT", "v4"), pages_dir, progress=page_progress)
         if got["errors"]:
+            st["unread"] = list(got["errors"])
             why = next(iter(got["errors"].values()))
             raise RuntimeError(f"{_page_list(got['errors'])} of {st['pages']} could not be read ({why}). "
                                "Nothing was written; run it again to read only what is missing")
@@ -175,6 +244,9 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
             st["notes"].append(stood_in(fonts))
         if turned := st["stats"].get("pages_turned"):
             st["notes"].append(f"turned upright: {_page_list(turned)}, which lay sideways or upside down")
+        if unread := st["stats"].get("words_lost"):
+            st["notes"].append("printed but not read aloud: " + "; ".join(f'page {p} "{t[:60]}"' for p, t in unread[:5])
+                               + (f"; and {len(unread) - 5} more" if len(unread) > 5 else ""))
         if short := st["stats"].get("hidden_short_text"):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])
@@ -217,7 +289,7 @@ def explain(rules, fonts=()):
         names = f" the PDF names ({', '.join(fonts)}) and run this again" if fonts else " the PDF names"
         out += (f" (7.21.4.1: a font is not embedded. Install the font{'s' if len(fonts) > 1 else ''}{names} (in Docker, "
                 "run setup.sh or setup.ps1 to give the container your fonts). An open look-alike is used "
-                "where there is one, unless PDFUA_EMBED_FONTS is set to installed or off. Symbol and barcode "
+                "where there is one, unless PDFUA_EMBED_FONTS is set to installed or off. Wingdings and barcode "
                 "fonts have none; see Troubleshooting in the README)")
     return out
 

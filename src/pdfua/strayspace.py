@@ -34,13 +34,22 @@ def _to_next(items, at, k):
 
 def drop(pdf, page) -> int:
     """Take the stray spaces out of a page's text. Returns how many."""
+    n, _ = _without(page, "q Q Tf Tc Tw TL Tz BT Tm T* ' \" Td TD Tj TJ")  # the text alone is quick to look at
+    if n:
+        n, out = _without(page, "")
+        page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
+    return n
+
+
+def _without(page, operators):
+    """(how many stray spaces, the operators without them); operators: the ones to look at, or all."""
     fonts = (page.obj.get("/Resources") or {}).get("/Font") or {}
     known, out, n = {}, [], 0
     st = {"font": None, "size": 0.0, "Tc": 0.0, "Tw": 0.0, "Tz": 1.0, "TL": 0.0}
     stack = []
     x = lx = 0.0  # the pen and the start of the line, along the line, in text space
     end = by = None  # where the last visible letter ends (None when it is not on this line), and its font
-    for operands, op in pikepdf.parse_content_stream(page):
+    for operands, op in pikepdf.parse_content_stream(page, operators):
         o = str(op)
         if o == "q":
             stack.append(dict(st))
@@ -101,6 +110,4 @@ def drop(pdf, page) -> int:
                 out.append(([Array(new)], Operator("TJ")))
                 continue
         out.append((operands, op))
-    if n:
-        page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
-    return n
+    return n, out
