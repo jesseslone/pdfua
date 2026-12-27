@@ -41,6 +41,12 @@ IMPROVED = [
     ("0.3.6", "every printed word is checked against what is read; faint, drawn and letter-by-letter text is read; text in fonts that claim very tall letters is in order", lambda r: True),
     ("0.3.6", "a page that was not read well is read once more before the file is given up", lambda r: True),
     ("0.3.6", "text in Cyrillic, Korean and other scripts is matched to its place", lambda r: True),
+    ("0.3.7", "tags a file came with are replaced by new ones, not repaired; descriptions people wrote are kept", lambda r: True),
+    ("0.3.7", "forms and boxes that were read as tables with heads are tagged as passages", lambda r: True),
+    ("0.3.7", "an empty table cell is no longer heard as \"None\"; boxes of a newsletter are read one after the other, each title with its text", lambda r: True),
+    ("0.3.7", "files tagged side by side no longer lose each other's readings when one of them is read a second time", lambda r: r.get("command") == "tag"),
+    ("0.3.7", "boxes and bullets set in Wingdings are heard as what they are; which boxes are marked is heard on scans too", lambda r: True),
+    ("0.3.7", "heading levels follow numbering and print size more closely; lettered and numbered section headings are no longer read as a list", lambda r: True),
 ]
 
 

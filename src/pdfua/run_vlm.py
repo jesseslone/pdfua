@@ -19,6 +19,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
@@ -307,6 +308,36 @@ def _alone(page, variant):
     text = prompts.V1 + (prompts.TITLE_FIELD if variant in ("v4", "v5", "v6", "v7") else "")
     c, usage = call([img(page), {"type": "text", "text": text}])
     return (c, usage) if parse(c) else None
+
+
+BOXES = """
+
+The ruled boxes of this page are layout: it is a form or a page set in boxes, not a table. Give what is in them as headings, passages, list items and labels, in the order a person reads the page: everything that belongs to one box or section together, under its own heading or label, before the next begins. Use "Table" only for a part where several rows of records or values stand under the same column heads."""
+
+
+def as_boxes(pdf, runs, n, doc) -> bool:
+    """Read page n (from 1) again, told that its boxes are layout. The new reading replaces the saved one when it
+    has the same words and is no table any more."""
+    out = Path(runs) / f"{Path(pdf).stem}_p{n}.json"
+    old = json.loads(out.read_text())
+    if old.get("boxes"):
+        return False  # asked before
+    was, page = parse(old["content"]) or [], doc[n - 1]
+    c, usage = call([img(page), {"type": "text", "text": prompts.V1 + prompts.TITLE_FIELD + BOXES}])
+    new = parse(c, salvage=False)
+
+    def words(els):
+        return Counter(w for e in els for w in re.findall(r"\w+", json.dumps(
+            [e.get("text"), e.get("label"), e.get("alt"), e.get("rows")], ensure_ascii=False).lower()) if w != "null")
+
+    def rows(els):
+        return max([len(e.get("rows") or []) for e in els if e.get("role") == "Table"], default=0)
+    old["boxes"] = True
+    better = bool(new) and (words(was) & words(new)).total() >= 0.95 * words(was).total() and rows(new) * 2 < rows(was)
+    if better:
+        old.update(content=c, usage=usage, alone=True)
+    _save(out, **old)
+    return better
 
 
 def _save(out, **reading):

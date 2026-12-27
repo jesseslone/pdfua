@@ -1,8 +1,9 @@
-"""What a table without heads really is: the model says, plain code checks and tags it as that.
+"""What a table really is: the model says, plain code checks and tags it as that.
 
 Forms, the block at the top of a policy, lists set in columns and addresses side by side are often read
-as tables. Cell by cell, "column 3: PAGE:, column 4: Page 1 of 2" tells a listener little. Only tables
-read without any head are asked about, one short call each. The answers are saved next to the readings.
+as tables. Cell by cell, "column 3: PAGE:, column 4: Page 1 of 2" tells a listener little; a table is for tabular data only.
+Each table is asked about in one short call: one without heads, what heads it has, if any; one with
+heads, whether it is tabular data at all. The answers are saved next to the readings.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from pathlib import Path
 from pikepdf import Array, Dictionary, Name
 
 DPI = 150
-KINDS = ("columns", "rows", "pairs", "list", "blocks", "grid")
+KINDS = ("columns", "rows", "pairs", "list", "blocks", "grid", "data")
 
 PROMPT = """The picture is one page. A listener who cannot see it hears a table cell by cell, each cell with its column head and row head. The table below was read from this page without any heads. Look at the picture and say what it really is:
 
@@ -29,6 +30,18 @@ The table, row by row:
 {rows}
 
 Reply with JSON only: {{"kind": "...", "row": number or null, "order": "down", "across" or null}}"""
+
+PROMPT_HEADS = """The picture is one page. A listener who cannot see it hears a table cell by cell, each cell with its column head. That helps for tabular data and gets in the way for anything else that is only set in boxes or columns. The table below was read from this page. Look at the picture and say what it really is:
+
+- "data": a real table. Its rows are records of one kind or its cells are values, and the heads say what the cells below or beside them are. A table to be filled in is one too when several rows ask for the same things (a log, a sign-in sheet, a list of beneficiaries). So is one of two columns when its heads name them: names and phone numbers, services and counts, conditions and what applies.
+- "pairs": labels and their values or blanks, as in a form or the block at the top of a policy: each label belongs to the one place beside or below it.
+- "list": single items of one kind, set in columns only to save space.
+- "blocks": passages, instructions or parts of a form set in boxes, side by side or one below another.
+
+The table, row by row:
+{rows}
+
+Reply with JSON only: {{"kind": "..."}}"""
 
 
 def _file(pdf, runs) -> Path:
@@ -46,6 +59,27 @@ def _num(v) -> int:
 def headless(e) -> bool:
     return e.get("role") == "Table" and not _num(e.get("header_rows")) and not _num(e.get("header_cols")) \
         and not e.get("continued_from_previous") and any(any(r) for r in _rows(e))
+
+
+def _begin(pages) -> None:
+    """A table goes on from the page before only when that page ends in one, whatever the reading says."""
+    for p, els in enumerate(pages):
+        last = next((x for x in reversed(pages[p - 1] if p else []) if str(x.get("role")).lower() != "artifact"), {})
+        for e in els:
+            if e.get("role") == "Table" and e.get("continued_from_previous") and last.get("role") != "Table":
+                e["continued_from_previous"] = False
+
+
+def _asked(pages):
+    """(page from 0, table) for every table to ask about. One that goes on over a page is tabular data."""
+    _begin(pages)
+    for p, els in enumerate(pages):
+        after = next((x for x in (pages[p + 1] if p + 1 < len(pages) else []) if str(x.get("role")).lower() != "artifact"), {})
+        last = next((x for x in reversed(els) if str(x.get("role")).lower() != "artifact"), None)
+        for e in els:
+            if headless(e) or (e.get("role") == "Table" and not e.get("continued_from_previous") and any(any(r) for r in _rows(e))
+                               and not (e is last and after.get("role") == "Table" and after.get("continued_from_previous"))):
+                yield p, e
 
 
 def _key(e) -> str:
@@ -72,14 +106,24 @@ def ask(png, e):
     text = "\n".join(f"{i + 1}. " + " | ".join(c[:80] or "(empty)" for c in r) for i, r in enumerate(rows[:25]))
     if len(rows) > 25:
         text += f"\n... {len(rows)} rows in all"
-    for _ in range(2):
-        if (got := parse(_call(png, PROMPT.format(rows=text)))) is not None:
-            return got
-    return None
+
+    def say(prompt):
+        for _ in range(2):
+            if (got := parse(_call(png, prompt.format(rows=text)))) is not None:
+                return got
+        return None
+    if not headless(e):
+        return say(PROMPT_HEADS)
+    got = say(PROMPT)
+    if got and got["kind"] in ("columns", "rows", "grid"):  # where its heads are says nothing of whether it is a table
+        really = (say(PROMPT_HEADS) or {}).get("kind")
+        if really == "blocks" or really == "pairs" and got["kind"] == "columns" and max(map(len, rows)) > 2:
+            return {"kind": really, "row": 0, "order": None}
+    return got
 
 
 def look(pdf, runs, pages, doc, workers=8) -> list:
-    """Ask about every table without heads not asked yet. Returns the pages (from 1) left without an answer."""
+    """Ask about every table not asked about yet. Returns the pages (from 1) left without an answer."""
     from .run_vlm import file_id
     out, src = _file(pdf, runs), file_id(pdf)
     try:
@@ -88,7 +132,7 @@ def look(pdf, runs, pages, doc, workers=8) -> list:
     except (OSError, ValueError):
         saved = {}
     saved = {"source": src, "tables": saved.get("tables") or {}}
-    todo = [(p, e) for p, els in enumerate(pages) for e in els if headless(e) and f"{p + 1} {_key(e)}" not in saved["tables"]]
+    todo = [(p, e) for p, e in _asked(pages) if f"{p + 1} {_key(e)}" not in saved["tables"]]
     png = {p: doc[p].png(dpi=DPI) for p in sorted({p for p, _ in todo})}
     down = []  # failed calls in a row: when the model has stopped answering, the rest are not asked
 
@@ -115,6 +159,16 @@ def look(pdf, runs, pages, doc, workers=8) -> list:
     return sorted(set(missed))
 
 
+def boxed(pdf, runs, pages, least=4) -> list:
+    """The pages (from 1) where a table of some size is only passages or parts of a form set in boxes."""
+    try:
+        saved = json.loads(_file(pdf, runs).read_text())["tables"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return sorted({p + 1 for p, e in _asked(pages) if len(_rows(e)) >= least
+                   and (saved.get(f"{p + 1} {_key(e)}") or {}).get("kind") == "blocks"})
+
+
 def _sorted(items) -> bool:
     key = [[(0, int(w), "") if w.isdigit() else (1, 0, w) for w in re.findall(r"\d+|[^\W\d_]+", t.lower())] for t in items]
     return len(items) > 3 and all(a <= b for a, b in zip(key, key[1:]))
@@ -135,13 +189,29 @@ def apply(pdf, runs, pages) -> list:
     except (OSError, ValueError, KeyError, TypeError):
         return []
     done = []
+    _begin(pages)
     for p, els in enumerate(pages):
         for e in els:
-            got = saved.get(f"{p + 1} {_key(e)}") if headless(e) else None
+            got = saved.get(f"{p + 1} {_key(e)}") if e.get("role") == "Table" and not e.get("continued_from_previous") else None
             if not got:
                 continue
             rows, kind = _rows(e), got["kind"]
             nc = max(len(r) for r in rows)
+            if not headless(e):
+                if len(rows) == 2 and nc > 1 and all(rows[0]) and not any(rows[1]):
+                    kind = "pairs"  # one empty place under each label: a form
+                    nc = 3
+                said = [c for r in rows for c in r if c]
+                if nc == 2 and any(not c or c.endswith(":") for c in rows[0]):
+                    nc = 3  # a label, or nothing, where a head would be
+                if nc == 2 and sum(bool(re.match(r"[^:]{2,40}:(\s|$)", c)) for c in said) >= len(said) / 2:
+                    nc = 3  # "DATE: 01/01/22", "CHAPTER: 300": each says its own label
+                # two columns under their heads, a name and its value, are heard well as a table
+                if kind == "blocks" or kind == "pairs" and nc > 2:
+                    e["header_rows"] = e["header_cols"] = 0
+                    e["_really"] = (kind, None, rows)
+                    done.append((p + 1, kind))
+                continue
             if kind == "columns":
                 if not (0 < got["row"] <= min(3, len(rows) - 1) and sum(map(bool, rows[got["row"] - 1])) >= max(2, nc / 2)):
                     continue
@@ -151,7 +221,7 @@ def apply(pdf, runs, pages) -> list:
                 if nc < 2 or not all(names) or len(set(names)) < len(names):  # a name must name one row
                     continue
                 e["header_cols"] = 1
-            elif kind in ("pairs", "list", "blocks") and len(rows) <= 30:
+            elif kind == "blocks" or kind in ("pairs", "list") and len(rows) <= 30:
                 figures = [c for r in rows for c in r if re.fullmatch(r"[$€£(]?[\d.,]+[%)]?", c)]
                 if kind == "list" and len(figures) > sum(bool(c) for r in rows for c in r) / 4:
                     continue  # figures belong to something

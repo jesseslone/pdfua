@@ -37,7 +37,7 @@ from .pdfpage import Matrix, Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import blanks, everyword, headings, post, strayspace, tables
+from . import blanks, everyword, headings, ownalt, post, strayspace, tables, ticks
 
 FONT = next((p for p in [Path.home() / "Library/Fonts/LiberationSans-Regular.ttf",
                          Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -80,12 +80,18 @@ def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True, proofed: bo
     unhide_unrepeated_headers(pages)
     read_running_text_once(pages)
     footnotes(pages)
+    post.two_line_heads(pages)
     post.label_then_title(pages)  # after footnotes: a footnote between label and title is a Note by now
     _told.proofread = proofread.apply(pdf, runs, pages) if proofed else []
     _told.tables_seen = tables.apply(pdf, runs, pages) if proofed else []
+    _told.boxes_marked = ticks.apply(pdf, runs, pages) if proofed else []
+    headings.part_titles(pages, pdf)
+    headings.split_sections(pages, pdf)
+    headings.one_series(pages, headings._series_said(pdf, runs) if proofed else None)  # before the review, which sees what it finds
     _told.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
     if reviewed:
         _told.headings_changed += post.missing_outline(pages)
+        _told.headings_changed += headings.among_items(pages, pdf)
         _told.headings_changed += headings.by_print(pages, pdf, down=not headings.reviewed(pdf, runs))
         if not headings.reviewed(pdf, runs):
             _told.headings_changed += headings.sentences(pages, pdf)
@@ -624,6 +630,9 @@ def add_text_layers(pdf, rdoc, pages, replaced=None, overlaid=None, partial=None
             # a pasted picture of a paragraph): what the model read there would vanish untagged
             prev = f" {' '.join(_norm_words(' '.join(text_of(e) for e in pages[pno - 1])))} " if pno else ""
             boxes = missing_text_boxes(page, els, prev_text=prev) + missing_lines(page, els) if els and writer is not None else []
+            own = {b[2][0] for b in boxes if len(b) > 2}
+            boxes += [(Rect(r.x0, r.y0, r.x0 + 12, r.y0 + 13), e["label"], (i, None, None, 1)) for i, e in enumerate(els) if e.get("_drawn")
+                      and i not in own and writer is not None and (r := rect_of(e, page)) is not None]  # a box that is drawn, before words that are text
             if boxes:
                 writer.write(pg, page, boxes)
                 if partial is not None:
@@ -3653,6 +3662,37 @@ WINGDINGS = {0x46: "\u261e", 0x6C: "\u25cf", 0x6E: "\u25a0", 0x6F: "\u2610", 0x7
              0xE0: "\u2192", 0xFB: "\u2717", 0xFC: "\u2714", 0xFD: "\u2612", 0xFE: "\u2611"}
 
 
+WINGDINGS2 = {0x4F: "\u2717", 0x50: "\u2713", 0x51: "\u2612", 0x52: "\u2611", 0x53: "\u2612", 0x54: "\u2612", 0xA3: "\u2610"}
+
+
+def name_symbols(pdf) -> int:
+    """Word processors embed Wingdings with a table that gives each mark a private code (U+F0xx), which a screen
+    reader passes over or calls unknown. The box, check or bullet it draws is said instead. Returns fonts changed."""
+    from .fonts import _parse_tounicode_cmap
+    n = 0
+    for font in pdf.objects:
+        if not (isinstance(font, pikepdf.Dictionary) and font.get("/Type") == "/Font" and isinstance(font.get("/ToUnicode"), pikepdf.Stream)):
+            continue
+        name = re.fullmatch(r"wingdings ?(2?)(-?regular)?", _base(font).lower())
+        if not name:
+            continue
+        marks, wide = WINGDINGS2 if name[1] else WINGDINGS, font.get("/Subtype") == "/Type0"
+        data = font.ToUnicode.read_bytes()
+        try:
+            have = _parse_tounicode_cmap(data)
+        except Exception:  # noqa: BLE001 - a table that cannot be read stays as it is
+            continue
+        code = lambda u: u if isinstance(u, int) else ord(u) if u and len(u) == 1 else 0  # noqa: E731
+        say = {c: marks[code(u) - 0xF000] for c, u in have.items() if code(u) - 0xF000 in marks}
+        if not say or b"endcmap" not in data or len(say) > 100:
+            continue
+        k = data.rindex(b"endcmap")
+        block = f"{len(say)} beginbfchar\n" + "".join(f"<{c:0{4 if wide else 2}X}> <{ord(u):04X}>\n" for c, u in sorted(say.items())) + "endbfchar\n"
+        font.ToUnicode = pdf.make_stream(data[:k] + block.encode() + data[k:])  # later entries win
+        n += 1
+    return n
+
+
 def _symbol(font, code):
     return WINGDINGS.get(code) if re.fullmatch(r"wingdings(-?regular)?", _base(font).lower()) else None
 
@@ -4124,8 +4164,10 @@ def _run_open(a, opened, more=()):
     rdoc = pdfpage.open_pdf(rep)
     opened.append(rdoc)
     pages = load_pages(src, Path(a.runs), len(rdoc))
-    headings_changed, proofed, tables_seen = _told.headings_changed, _told.proofread, _told.tables_seen
+    headings_changed, proofed, tables_seen, boxes_marked = _told.headings_changed, _told.proofread, _told.tables_seen, _told.boxes_marked
     definition_lists(pages, rdoc)
+    alts_wrong = []
+    own_alts, alts_left = ownalt.keep(rep, pages, list(rdoc), ownalt.misfits(src, a.runs), alts_wrong)
     in_pictures = words_in_pictures(rdoc, pages)
     read_silenced(rdoc, pages)
     everyword.give_a_place(more, pages, list(rdoc))
@@ -4191,6 +4233,7 @@ def _run_open(a, opened, more=()):
                     or not els and fp.ink(Rect(0, 0, fp.rect.width, fp.rect.height)) > 0.005):
                 pages_empty.append(pno + 1)
     stats["pages_empty"] = pages_empty
+    stats["descriptions_kept"], stats["descriptions_left"], stats["descriptions_wrong"] = own_alts, alts_left, alts_wrong
     stats["letters_not_written"] = unwritten
     stats["pages_turned"] = turned
     hidden, stats["hidden_short_text"] = hidden_body_text(pages, fdoc_pages_rects)
@@ -4211,6 +4254,7 @@ def _run_open(a, opened, more=()):
     stats["proofread"] = proofed
     stats["words_in_pictures"] = in_pictures
     stats["tables_seen"] = tables_seen
+    stats["boxes_marked"] = boxes_marked
     labels = annot_labels(pdf, fdoc_pages_rects)
     better_labels(pdf, fdoc_pages_rects, labels)
     name_fields(pdf, labels)
@@ -4221,7 +4265,7 @@ def _run_open(a, opened, more=()):
     stats["missing_glyph_boxes_named"] = name_missing_glyph_boxes(pdf)
     hints = infer_codes(fdoc_pages_rects, pages, unresolved_codes(pdf))
     joined = infer_joined(pdf, fdoc_pages_rects, pages)
-    stats["tounicode_completed"] = complete_tounicode(pdf, hints) + complete_tounicode_cid(pdf, joined)
+    stats["tounicode_completed"] = complete_tounicode(pdf, hints) + complete_tounicode_cid(pdf, joined) + name_symbols(pdf)
     stats["glyphs_inferred"] = {f"{b}:{c}": t for (b, c), t in {**hints, **joined}.items()}
     fit_cid_programs(pdf, _used_cids(pdf))
     fix_font_dicts(pdf)

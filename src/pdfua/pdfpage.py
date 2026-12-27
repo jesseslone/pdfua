@@ -327,6 +327,19 @@ class Page:
         self._chars = out
         return out
 
+    @_locked
+    def sizes(self) -> list:
+        """The size each character of `chars` is printed in, as the file states it; 0 where it does not."""
+        tp, out = self._page.get_textpage(), []
+        try:
+            for i in range(tp.count_chars()):
+                m = raw.FS_MATRIX()
+                up = math.hypot(m.c, m.d) if raw.FPDFText_GetMatrix(tp.raw, i, ctypes.byref(m)) else 0
+                out.append(raw.FPDFText_GetFontSize(tp.raw, i) * up)
+        finally:
+            tp.close()
+        return out
+
     def words(self):
         """[(x0, y0, x1, y1, text, block, line, word)] like a word list: split at spaces and line
         breaks; lines numbered within blocks, a new block at a large vertical or horizontal jump."""
@@ -489,6 +502,10 @@ def open_pdf(path) -> Document:
 OWN = "/PdfuaOwn"  # marks a line of our own invisible text with the element it belongs to; gone when tagged
 
 
+# box signs that text fonts lack, and the character whose shape stands in for them: nothing of it is seen
+STAND_IN = {"\u2610": "\u2550", "\u2611": "\u2551", "\u2612": "\u2552"}
+
+
 class InvisibleText:
     """Writes text invisibly (render mode 3) into page-space boxes, in an embedded TrueType
     font as a Type0/Identity-H font with a ToUnicode map, so any Unicode text extracts exactly."""
@@ -498,7 +515,10 @@ class InvisibleText:
         self.pdf = pdf
         self.path = font_path
         self.tt = TTFont(str(font_path))
-        self.cmap = self.tt.getBestCmap()
+        self.cmap = dict(self.tt.getBestCmap())
+        for sign, shape in STAND_IN.items():
+            if ord(sign) not in self.cmap and ord(shape) in self.cmap:
+                self.cmap[ord(sign)] = self.cmap.pop(ord(shape))
         self.upem = self.tt["head"].unitsPerEm
         self.hmtx = self.tt["hmtx"]
         self.order = self.tt.getGlyphOrder()

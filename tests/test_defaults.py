@@ -67,19 +67,49 @@ def _tagged(site, read, monkeypatch, repaired=("PASS", [])):  # noqa: F811
     return root, bak, calls
 
 
-def test_good_tags_that_came_with_a_file_are_kept(site, monkeypatch):  # noqa: F811
-    root, bak, calls = _tagged(site, (0, 1, 2), monkeypatch)
-    assert _did(scan.run_scan(root, bak)) == {"a.pdf": "repaired"} and not calls
-
-
-@pytest.mark.parametrize("read,repaired", [((0,), ("PASS", [])), ((0, 1, 2), ("FAIL", ["7.2-42"])), ((0, 2), ("PASS", []))])
-def test_tags_that_came_with_a_file_and_are_not_enough_are_replaced(site, monkeypatch, read, repaired):  # noqa: F811
-    root, bak, calls = _tagged(site, read, monkeypatch, repaired)
+@pytest.mark.parametrize("read", [(0,), (0, 2), (0, 1, 2)])
+def test_tags_that_came_with_a_file_that_fails_are_replaced(site, monkeypatch, read):  # noqa: F811
+    root, bak, calls = _tagged(site, read, monkeypatch)
     original = (root / "a.pdf").read_bytes()
     r = scan.run_scan(root, bak)
-    assert _did(r) == {"a.pdf": "replaced"} and calls and r["files"][0]["was"]
+    assert _did(r) == {"a.pdf": "replaced"} and calls
     assert all(t in _heard(root / "a.pdf") for t in ("555-0142", "front door"))
     assert (bak / "a.pdf").read_bytes() == original
+
+
+def test_tags_that_came_with_a_file_are_repaired_when_new_ones_are_no_good(site, monkeypatch):  # noqa: F811
+    root, bak, calls = _tagged(site, (0, 2), monkeypatch)
+    monkeypatch.setattr(jobs, "verapdf", lambda p: ("PASS", []) if p.parent.name == "own" else ("FAIL", ["7.21.4.1-1"]))
+    f = scan.run_scan(root, bak)["files"][0]
+    assert f["action"] == "repaired" and calls and any("7.21.4.1" in n for n in f["notes"])
+    assert any("555-0142" in n for n in f["notes"]) and not (bak / ".pdfua-work").exists()
+
+
+def test_a_file_an_earlier_version_only_repaired_is_tagged_from_its_original(site):  # noqa: F811
+    root, bak, calls = site
+    _pdf(bak / "good.pdf", (0, 1, 2))
+    man = json.loads((bak / ".pdfua-scan.json").read_text())
+    man["files"]["good.pdf"]["original_sha256"] = scan._sha256(bak / "good.pdf")
+    del man["files"]["lossy.pdf"]
+    (root / "lossy.pdf").unlink()
+    (bak / ".pdfua-scan.json").write_text(json.dumps(man))
+    (bak / "pdfua-report-20261225-010101.json").write_text(json.dumps({"files": [{"file": "good.pdf", "action": "repaired"}]}))
+    (bak / "pdfua-report-20261225-020202.json").write_text(json.dumps({"files": [{"file": "good.pdf", "action": "skipped"}]}))
+    assert _did(scan.run_scan(root, bak, keep_tags=True)) == {"good.pdf": "skipped"} and not calls
+    man = json.loads((bak / ".pdfua-scan.json").read_text())
+    man["files"]["good.pdf"].pop("rechecked")
+    (bak / ".pdfua-scan.json").write_text(json.dumps(man))
+    assert _did(scan.run_scan(root, bak)) == {"good.pdf": "replaced"} and len(calls) == 1
+    assert _did(scan.run_scan(root, bak)) == {"good.pdf": "skipped"} and len(calls) == 1
+
+
+def test_a_file_that_passes_is_left_alone_but_its_headings_are_looked_at(site, monkeypatch):  # noqa: F811
+    root, bak, calls = _tagged(site, (0, 1, 2), monkeypatch)
+    monkeypatch.setattr(scan, "tag_state", lambda p: ("accessible", None))
+    monkeypatch.setattr("pdfua.repair.quality", lambda p: ["its tags have no headings, so a reader cannot jump between sections"])
+    before = (root / "a.pdf").read_bytes()
+    f = scan.run_scan(root, bak)["files"][0]
+    assert f["action"] == "skipped" and "no headings" in f["why"] and not calls and (root / "a.pdf").read_bytes() == before
 
 
 def test_tags_can_be_kept_whatever_they_are_like(site, monkeypatch):  # noqa: F811
@@ -102,9 +132,49 @@ def test_a_finished_file_that_came_with_tags_is_tagged_afresh_when_words_are_mis
     assert _did(scan.run_scan(root, bak))["lossy.pdf"] == "replaced" and "555-0142" in _heard(root / "lossy.pdf")
 
 
-def test_repaired_tags_stay_when_new_ones_are_no_better(site, monkeypatch):  # noqa: F811
-    root, bak, calls = _tagged(site, (0, 2), monkeypatch)
-    monkeypatch.setattr(jobs, "verapdf", lambda p: ("PASS", []) if p.parent.name != "new" else ("FAIL", ["7.21.4.1-1"]))
-    f = scan.run_scan(root, bak)["files"][0]
-    assert f["action"] == "repaired" and calls and any("555-0142" in n and "7.21.4.1" in n for n in f["notes"])
-    assert not (bak / ".pdfua-work").exists()
+@pytest.mark.parametrize("levels,said", [("111111", True), ("122322", False)])
+def test_the_report_says_when_all_headings_of_a_passing_file_are_on_one_level(tmp_path, monkeypatch, levels, said):
+    import pikepdf
+    from pikepdf import Array, Dictionary, Name
+    pdf = pikepdf.new()
+    pg = pdf.add_blank_page(page_size=(612, 792))
+    pg.obj.Resources = Dictionary(Font=Dictionary(F1=Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)))
+    pg.Contents = pdf.make_stream("\n".join(f"/H{v} <</MCID {i}>> BDC BT /F1 12 Tf 72 {700 - 30 * i} Td (Part {i}) Tj ET EMC" for i, v in enumerate(levels)).encode())
+    top = pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document))
+    top.K = Array([pdf.make_indirect(Dictionary(Type=Name.StructElem, S=Name(f"/H{v}"), K=i, Pg=pg.obj, P=top)) for i, v in enumerate(levels)])
+    pdf.Root.StructTreeRoot = pdf.make_indirect(Dictionary(Type=Name.StructTreeRoot, K=top))
+    (tmp_path / "in").mkdir()
+    pdf.save(tmp_path / "in/a.pdf")
+    monkeypatch.setattr(scan, "tag_state", lambda p: ("accessible", None))
+    monkeypatch.setattr(scan.shutil, "which", lambda _: "/bin/true")
+    f = scan.run_scan(tmp_path / "in", tmp_path / "bak")["files"][0]
+    assert f["action"] == "skipped" and ("headings are on one level" in f["why"]) is said
+
+
+@pytest.mark.parametrize("second", [EMPTY, GOOD])
+def test_reading_one_file_again_leaves_the_readings_of_the_others_alone(tmp_path, model, second):  # noqa: F811
+    """`pdfua tag folder` works on several files at once, and their readings are in one folder."""
+    pages = tmp_path / "out/pages"
+    names = ("b_p1.json", "a_b_p1.json", "a_b_look.json")
+
+    def reply(n):
+        if n == 1:
+            return EMPTY
+        for name in names:  # meanwhile another file is being read
+            (pages / name).write_text("{}")
+        return second
+    model.reply = reply
+    st = jobs.process(make_pdf(tmp_path / "a.pdf"), tmp_path / "out")
+    assert model.calls >= 2 and bool(st["problems"]) == (second == EMPTY)
+    assert [n for n in names if not (pages / n).exists()] == [] and (pages / "a_p1.json").exists()
+    assert sorted(x.name for x in (tmp_path / "out").iterdir()) == ["a.pdf", "pages"]
+
+
+def test_files_read_again_at_the_same_time_do_not_mix(tmp_path, model):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+    model.reply = EMPTY
+    pdfs = [make_pdf(tmp_path / f"{n}.pdf") for n in "abcdef"]
+    with ThreadPoolExecutor(6) as ex:
+        done = list(ex.map(lambda p: jobs.process(p, tmp_path / "out"), pdfs))
+    assert all(st["problems"] for st in done)
+    assert sorted(x.name for x in (tmp_path / "out/pages").glob("*_p1.json")) == [f"{n}_p1.json" for n in "abcdef"]

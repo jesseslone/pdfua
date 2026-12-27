@@ -10,6 +10,7 @@ there is little room for drift, and the review did not help them.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -286,20 +287,23 @@ def apply(pdf: Path, runs: Path, pages) -> int:
 
 
 def _printed(page):
-    """[(word, font, height, x, y)] of a page, for finding a heading by its words."""
+    """[(word, font, size, x, y)] of a page, for finding a heading by its words. The size is the one the file
+    states: the letters' own height differs from word to word where a font does not say how tall it is."""
     out, buf = [], []
+    sizes = page.sizes()
+    stated = len(sizes) == len(page.chars()) and all(z > 0 for z, c in zip(sizes, page.chars()) if not c[0].isspace() and not c[4])
 
     def flush():
-        w = re.sub(r"[\W_]", "", "".join(c for c, _, _ in buf)).lower()
+        w = re.sub(r"[\W_]", "", "".join(c[0] for c in buf)).lower()
         if w:
-            rs = [r for _, r, _ in buf]
-            out.append((w, buf[0][2], round(max(r.height for r in rs), 1), rs[0].x0, rs[0].y0))
+            rs = [c[1] for c in buf]
+            out.append((w, buf[0][2], round(max(c[3] for c in buf) if stated else max(r.height for r in rs), 1), rs[0].x0, rs[0].y0))
         buf.clear()
-    for ch, r, f, _m, _g in page.chars():
+    for k, (ch, r, f, _m, _g) in enumerate(page.chars()):
         if ch.isspace() or ch == "\x00":
             flush()
         else:
-            buf.append((ch, r, f))
+            buf.append((ch, r, f, sizes[k] if stated else 0))
     flush()
     return out
 
@@ -321,6 +325,264 @@ def _print_of(e, page, words):
     return max(dict.fromkeys(got), key=got.count)
 
 
+def part_titles(pages, pdf) -> int:
+    """A page's own title is a title when it is printed as large as the document's: a second poster, an attached form.
+    In smaller print it is a chapter's, and stays a section heading. Returns how many are titles."""
+    from . import pdfpage
+    own = [(p, e) for p, _, e in listed(pages) if e.pop("_part", None)]
+    first = next(((p, e) for p, _, e in listed(pages) if e["role"] == "H1"), None)
+    if not own or not first:
+        return 0
+    doc, n = pdfpage.open_pdf(pdf), 0
+    size = [(_print_of(e, doc[p], _printed(doc[p])) or (None, 0))[1] for p, e in [first, *own]]
+    for (_, e), z in zip(own, size[1:]):
+        if size[0] and z >= 0.98 * size[0]:
+            e["role"] = "H1"
+            n += 1
+    return n
+
+
+def _numbering(texts) -> list:
+    """How each heading is numbered: "upper_roman", "upper_alpha", "decimal2" ..., None for one that is not."""
+    from .post import _letter, _walk, marker_style
+    stack, prev, out = [], {}, []
+    for t in texts:
+        st = marker_style(t)
+        if st:
+            _, st = _walk(stack, st, prev)
+            prev[st] = _letter(t)
+            if m := re.match(r"\s*(\d+(?:\.\d+)+)", t):
+                st += str(m[1].count(".") + 1)
+        out.append(st)
+    return out
+
+
+MARKED = re.compile(r"\(?([A-Z]{1,5})[.)]\s+\S")
+ROMAN = {"I": 1, "V": 5, "X": 10}
+
+
+def _places(mark) -> dict:
+    """The place a marker can hold in a series: "C." is third of the letters, "I." first of the numerals or ninth letter."""
+    out = {}
+    if len(mark) == 1:
+        out["letter"] = ord(mark) - 64
+    if set(mark) <= set(ROMAN):
+        v = [ROMAN[c] for c in mark]
+        out["numeral"] = sum(-a if a < b else a for a, b in zip(v, v[1:] + [0]))
+    return out
+
+
+PROMPT_SERIES = """One document has the lettered or numbered lines below. Each is shown with the start of the text that stands under it.
+
+{lines}
+
+They stand under the heading "{head}". The pages they are on are shown.
+
+Would a table of contents with one more level of detail list these lines? It would when each line names a topic and the text under it is the rules or explanation on that topic, even if the line is printed plainly. It would not when the lines are things listed, steps to do, people or answers, with a detail added to each.
+
+Answer with one JSON object: {{"why": "one short sentence", "sections": true or false}}"""
+
+
+def _series(pages):
+    """The series of lettered or numbered lines of a document: [(those that are headings [(page, heading)], its short list items
+    [(page, item, what comes after it)], the heading they stand under (page, heading), whether most have a passage under them, not a few
+    words or, as in a table of contents, more titles, its other items [(page, item)])]. Only where each short item has something under it."""
+    flow = [(p, e) for p, els in enumerate(pages) for e in els if str(e.get("role")).lower() != "artifact"]
+    runs, last = [], {}
+    for k, (_, e) in enumerate(flow):
+        head = bool(HEAD.fullmatch(str(e.get("role"))))
+        if not head and e.get("role") != "LI":
+            continue
+        m = MARKED.match(_text(e) if head else f"{str(e.get('label') or '').strip()} {_text(e)}")
+        at = _places(m[1]) if m else {}
+        kind = next((s for s, v in at.items() if s in last and v == last[s][0] + 1), None)
+        if kind:
+            last[kind][0] += 1
+            last[kind][1].append((k, head))
+        elif kind := next((s for s in ("numeral", "letter") if at.get(s) == 1), None):
+            last[kind] = [1, [(k, head)]]
+            runs.append(last[kind][1])
+    out = []
+    for run in runs:
+        its = {k for k, _ in run}
+        short = [k for k, head in run if not head and len(_text(flow[k][1]).split()) <= 12 and not re.search(r"[.;,]$", _text(flow[k][1]))]
+        if not short or not any(k + 1 in its or k + 1 == len(flow) for k in short):
+            above = next((x for x in reversed(flow[:run[0][0]]) if HEAD.fullmatch(str(x[1].get("role")))), None)
+            ends = sorted([k for k, _ in run] + [k for k, (_, e) in enumerate(flow) if k > run[-1][0] and HEAD.fullmatch(str(e.get("role")))][:1] + [len(flow)])
+            words = [sum(len(_text(e).split()) for _, e in flow[k + 1:next(x for x in ends if x > k)] if re.search(r"[.:;!?][)\"”’]*$", _text(e))) for k in short]
+            out.append(([flow[k] for k, head in run if head], [(*flow[k], flow[k + 1][1]) for k in short], above,
+                        2 * sum(w >= 12 for w in words) > len(words), [flow[k] for k, head in run if not head and k not in short]))
+    return out
+
+
+def _series_file(pdf, runs) -> Path:
+    return Path(runs) / f"{Path(pdf).stem}_series.json"
+
+
+def _series_said(pdf, runs) -> dict:
+    from .run_vlm import file_id
+    try:
+        saved = json.loads(_series_file(pdf, runs).read_text())
+        return dict(saved["sections"]) if saved.get("source") == file_id(pdf) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _series_key(its) -> str:
+    return " | ".join(f"{p + 1} {str(e.get('label') or '').strip()} {_text(e)}" for p, e, _ in its)
+
+
+def look_at_series(pdf, runs, pages, doc) -> list:
+    """Ask whether a series that was read as a list all through is one of sections. It takes two yeses. `pages` as
+    loaded, with the series already settled left out. Returns the pages (from 1) of those left without an answer."""
+    from . import run_vlm
+    said, missed, out = _series_said(pdf, runs), [], _series_file(pdf, runs)
+    for heads, its, above, passages, _ in _series(pages):
+        if heads or len(its) < 2 or above is None or not passages or (key := _series_key(its)) in said:
+            continue
+        lines = "\n".join(f"{str(e['label']).strip()} {_text(e)}\n    under it: {(str(a.get('label') or '') + ' ' + _text(a)).strip()[:140] or a.get('role')}"
+                          for _, e, a in its[:12])
+        ask = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(doc[p].png(dpi=90)).decode()}}
+               for p in sorted({p for p, *_ in its})[:3]]
+        ask.append({"type": "text", "text": PROMPT_SERIES.format(lines=lines, head=_text(above[1])[:140])})
+        yes = 0
+        try:
+            for _ in range(3):
+                got = re.findall(r'"sections"\s*:\s*(true|false)', run_vlm.call(ask)[0] or "")
+                if got and got[-1] == "false":
+                    said[key] = False
+                    break
+                yes += bool(got)
+                if yes == 2:
+                    said[key] = True
+                    break
+        except Exception:  # noqa: BLE001 - an extra: it stays a list, and when the model is down the rest is not asked
+            missed += [p + 1 for p, *_ in its]
+            break
+        if key not in said:
+            missed += [p + 1 for p, *_ in its]
+            continue
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"source": run_vlm.file_id(pdf), "sections": said}, ensure_ascii=False))
+        tmp.replace(out)
+    return sorted(set(missed))
+
+
+def split_sections(pages, pdf) -> int:
+    """In a series that has headings, an item read as one with the text below it is cut where the page cuts it: its first
+    line stands alone though the next word had room on it. Returns how many were cut."""
+    from . import pdfpage, tag
+    doc, n = None, 0
+    for p, els in enumerate(pages):
+        want = [e for e in els if e.get("role") == "LI" and MARKED.match(f"{str(e.get('label') or '').strip()} {_text(e)}") and len(_text(e).split()) > 4]
+        if not want:
+            continue
+        kin = [x for heads, _, _, _, rest in _series(pages) if heads for x in rest]
+        want = [e for e in want if any(x is e for _, x in kin)]
+        if not want:
+            continue
+        doc = doc or pdfpage.open_pdf(pdf)
+        lines = {}
+        for w in doc[p].words():
+            lines.setdefault((w[5], w[6]), []).append(w)
+        lines = sorted(lines.values(), key=lambda v: min(w[1] for w in v))
+        for e in want:
+            words, mark = _text(e).split(), str(e["label"]).strip()
+            for k, line in enumerate(lines[:-1]):
+                said = [w[4] for w in line]
+                if said[:1] != [mark] or not 1 <= len(said) - 1 <= min(9, len(words) - 1) or said[1:] != words[:len(said) - 1] or re.search(r"[.;,]$", said[-1]):
+                    continue
+                after = next((v for v in lines[k + 1:] if v[0][4] == words[len(said) - 1]), None)
+                box = tag.rect_of(e, doc[p])
+                if after is None or box is None:
+                    continue
+                edge = max(box.x1, max(w[2] for w in after))
+                if max(w[2] for w in line) + 1.5 * (after[0][2] - after[0][0]) + 6 > edge:
+                    continue  # the line was full
+                cut = round(1000 * (max(w[3] for w in line) + min(w[1] for w in after)) / 2 / doc[p].rect.height)
+                b = e["bbox"]
+                els.insert(next(i for i, x in enumerate(els) if x is e) + 1, {"role": "P", "text": " ".join(words[len(said) - 1:]), "bbox": [b[0], cut, b[2], max(b[3], cut + 5)]})
+                e.update(text=" ".join(said[1:]), bbox=[b[0], min(b[1], cut - 5), b[2], cut])
+                n += 1
+                break
+    return n
+
+
+def one_series(pages, said=None) -> int:
+    """A series ("A. Storage" ... "D. Repairs") read as headings on one page and as list items on another is headings
+    throughout, all under the heading they stand under; so is one read as a list that the model, asked about it, `said` is one of sections. Returns how many changed."""
+    n = 0
+    for heads, its, above, _, _ in _series(pages):
+        levels, under = [int(e["role"][1]) for _, e in heads], int(above[1]["role"][1]) if above else 0
+        if levels:
+            lv = max(levels, key=lambda v: (levels.count(v), v))
+            # those on the page of the heading they stand under were read in sight of it; overleaf it is not seen
+            here = [int(e["role"][1]) for p, e in heads if above and p == above[0]] or [under + 1] * any(above and p == above[0] for p, *_ in its)
+            if lv <= under and here and min(here) > under:
+                lv = min(6, max(here, key=lambda v: (here.count(v), v)))
+                for _, e in heads:
+                    n += e["role"] != f"H{lv}"
+                    e["role"] = f"H{lv}"
+        elif above and (said or {}).get(_series_key(its)):
+            lv = min(6, under + 1)
+        else:
+            continue
+        for _, e, _ in its:
+            e.update(role=f"H{lv}", text=f"{str(e.pop('label')).strip()} {_text(e)}")
+            n += 1
+    return n
+
+
+def among_items(pages, pdf) -> int:
+    """List items that are headings: a series ("A. Repairs", "B. Storage") of short lines, each with something of its
+    own under it, printed as at least two headings are and the text below them is not. One level below the heading
+    they stand under. Returns how many."""
+    from . import pdfpage
+    from .post import marker_style
+    heads = listed(pages)
+    if len(heads) < 2:
+        return 0
+    doc = pdfpage.open_pdf(pdf)
+    words, looks = {}, {}
+
+    def look(p, e):
+        if p not in words:
+            words[p] = _printed(doc[p])
+        return _print_of(e, doc[p], words[p])
+    runs, run, lv = [], [], 0
+    for p, els in enumerate(pages):
+        body = [e for e in els if str(e.get("role")).lower() != "artifact"]
+        for k, e in enumerate(body):
+            if HEAD.fullmatch(str(e.get("role"))):
+                runs.append((lv, run))
+                run, lv = [], int(e["role"][1])
+            elif e.get("role") == "LI" and lv and marker_style(e.get("label")) in ("upper_alpha", "upper_roman"):  # numbered steps are a list
+                after = body[k + 1] if k + 1 < len(body) else None
+                run.append((p, e, marker_style(e["label"]), after))
+    runs.append((lv, run))
+
+    def heads_like(st):
+        return sum(v for k, v in looks.items() if k and k[0] == st[0] and abs(k[1] - st[1]) <= 0.02 * st[1])
+    n = 0
+    for lv, run in runs:
+        for st in dict.fromkeys(x[2] for x in run):
+            mine = [x for x in run if x[2] == st]
+            if len(mine) < 2 or lv > 5 or any(len(_text(e).split()) > 8 or re.search(r"[.;,:]$", _text(e)) for _, e, *_ in mine) or any(a is not None and a.get("role") == "LI" and marker_style(a.get("label")) == st for *_, a in mine):
+                continue
+            if not looks:
+                for p, _, e in heads:
+                    looks[look(p, e)] = looks.get(look(p, e), 0) + 1
+            prints = {look(p, e) for p, e, *_ in mine}
+            under = {look(p, a) for p, *_, a in mine if a is not None and a.get("role") in ("LI", "P")}
+            if None in prints or any(heads_like(x) < 2 for x in prints) \
+                    or any(u and u[0] == x[0] and abs(u[1] - x[1]) <= 0.02 * x[1] for u in under for x in prints):
+                continue
+            for _, e, *_ in mine:
+                e.update(role=f"H{lv + 1}", text=f"{str(e.pop('label')).strip()} {_text(e)}")
+                n += 1
+    return n
+
+
 def by_print(pages, pdf, down=False) -> int:
     """Levels from print, where the page shows them plainly. Headings printed alike take the level most
     of them have. When two print sizes share a level and the smaller comes below the larger, the smaller
@@ -331,10 +593,15 @@ def by_print(pages, pdf, down=False) -> int:
         return 0
     doc = pdfpage.open_pdf(pdf)
     words = {p: _printed(doc[p]) for p in {p for p, _, _ in heads}}
-    groups = {}
-    for k, (p, _, e) in enumerate(heads):
-        st = _print_of(e, doc[p], words[p])
-        if st and e["role"] != "H1":
+    groups, title, like = {}, None, [_print_of(e, doc[p], words[p]) for p, _, e in heads]
+    sections = [st for st, (_, _, e) in zip(like, heads) if e["role"] != "H1"]
+    for k, (st, (p, _, e)) in enumerate(zip(like, heads)):
+        if e["role"] == "H1":
+            title = title or st
+            # one read as a title, but printed as the sections are and the title is not, is a section
+            if not (down and st and st != title and sections.count(st) >= 2):
+                continue
+        if st:
             groups.setdefault(st, []).append(k)
     # one print measures 11.8 here and 11.9 there: sizes of a font within 2% are one
     for font in {f for f, _ in groups}:
@@ -345,15 +612,33 @@ def by_print(pages, pdf, down=False) -> int:
             else:
                 last = size
     level = [int(e["role"][1]) for _, _, e in heads]
+    # "A. Repairs" under "V. Procedures" is not made its equal by being printed like it
+    how = _numbering([_text(e) for _, _, e in heads])
+    for st, ks in list(groups.items()):
+        if len({how[k] for k in ks} - {None}) > 1:
+            del groups[st]
+            for k in ks:
+                groups.setdefault((*st, how[k]), []).append(k)
+    part = [sum(e["role"] == "H1" for _, _, e in heads[:k + 1]) for k in range(len(heads))]  # under which title
+
+    def leads(a, b):  # a heading of print a comes before one of print b in the same part
+        first = {}
+        for k in groups[a]:
+            first.setdefault(part[k], k)
+        return any(first.get(part[k], k) < k for k in groups[b])
     before, most = list(level), {}
     for st, ks in groups.items():
         ls = [level[k] for k in ks]
         top = max(dict.fromkeys(ls), key=lambda v: (ls.count(v), -v))
-        if len(ks) >= (2 if down else 4) and ls.count(top) >= (.51 if down else .75) * len(ks):
+        # read at three levels, none of them the most: a print that comes this often still has one
+        if len(ks) >= (2 if down else 4) and ls.count(top) >= (.51 if down else .75) * len(ks) or down and len(ks) >= 6:
             most[st] = top
     for st in sorted(most, key=lambda s: -s[1]):
-        while down and most[st] < 6 and any(s[1] >= 1.03 * st[1] and most[s] == most[st] and min(groups[s]) < min(groups[st]) for s in most):
+        while down and most[st] < 6 and any(s[1] >= 1.03 * st[1] and most[s] == most[st] and leads(s, st) for s in most):
             most[st] += 1
+        larger = [most[s] for s in most if s[1] >= 1.03 * st[1] and leads(s, st)]
+        if down and larger:  # smaller print is one level down, however deep it was read
+            most[st] = min(most[st], max(larger) + 1)
     for st, lv in most.items():
         for k in groups[st]:
             level[k] = lv

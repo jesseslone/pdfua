@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 import subprocess
 import threading
 import time
@@ -101,15 +102,60 @@ def _proofread(pdf, pages_dir, st):
 
 
 def _look_at_tables(pdf, pages_dir, st):
-    """What the tables without heads really are. The file is still tagged if this fails."""
-    from . import pdfpage, tables, tag
+    """What the tables really are. The file is still tagged if this fails."""
+    from . import pdfpage, run_vlm, tables, tag
     try:
         with pdfpage.open_pdf(pdf) as d:
-            missed = tables.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+            pages = tag.load_pages(pdf, pages_dir, len(d), reviewed=False)
+            missed = tables.look(pdf, pages_dir, pages, d)
+            # taken apart, a form that was read as one table would be heard out of order: it is read again as a form
+            pages = tag.load_pages(pdf, pages_dir, len(d), reviewed=False, proofed=False)
+            if [n for n in tables.boxed(pdf, pages_dir, pages) if run_vlm.as_boxes(pdf, pages_dir, n, d)]:
+                _proofread(pdf, pages_dir, st)
+                pages = tag.load_pages(pdf, pages_dir, len(d), reviewed=False)
+                missed = sorted({*missed, *tables.look(pdf, pages_dir, pages, d)})
         if missed:
-            st["notes"].append(f"tables without heads on {_page_list(missed)} were not looked at again: the model gave no answer")
+            st["notes"].append(f"tables on {_page_list(missed)} were not looked at again: the model gave no answer")
     except Exception as e:  # noqa: BLE001 - the tables stand as they were read
-        st["notes"].append(f"tables without heads were not looked at again ({type(e).__name__})")
+        st["notes"].append(f"the tables were not looked at again ({type(e).__name__})")
+
+
+def _look_at_series(pdf, pages_dir, st):
+    """Whether lettered or numbered lines read as a list are the headings of sections. The file is still tagged if this fails."""
+    from . import headings, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = headings.look_at_series(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"whether lettered or numbered lines on {_page_list(missed)} are headings was not asked: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - they stay a list
+        st["notes"].append(f"whether lettered or numbered lines are headings was not asked ({type(e).__name__})")
+
+
+def _look_at_boxes(pdf, pages_dir, st):
+    """Which of the boxes drawn before the lines of a list are marked. The file is still tagged if this fails."""
+    from . import pdfpage, tag, ticks
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = ticks.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"if there are boxes before the lines of a list on {_page_list(missed)}, a listener is not told which are marked: "
+                               "the model gave no clear answer")
+    except Exception as e:  # noqa: BLE001 - the list is heard without them
+        st["notes"].append(f"boxes before the lines of a list were not looked at ({type(e).__name__})")
+
+
+def _look_at_descriptions(pdf, pages_dir, st):
+    """Whether the picture descriptions the file came with fit their pictures. The file is still tagged if this fails."""
+    from . import ownalt, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = ownalt.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"picture descriptions that came with the file were not compared with the pictures on {_page_list(missed)}: "
+                               "the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - the descriptions stand
+        st["notes"].append(f"the picture descriptions that came with the file were not compared with the pictures ({type(e).__name__})")
 
 
 def _review_headings(pdf, pages_dir, st):
@@ -149,6 +195,12 @@ def _worth(st) -> tuple:
             -len((st.get("stats") or {}).get("words_lost") or []))
 
 
+def _readings(folder: Path, pdf: Path) -> list:
+    """What was saved for this file. The folder also has the readings of files that are worked on at the same time."""
+    mine = re.compile(re.escape(pdf.stem) + r"_(p\d+|look|tables|series|ticks|alts|headings)\.json")
+    return [f for f in folder.iterdir() if mine.fullmatch(f.name)]
+
+
 def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
     """Read, tag and validate one PDF; pages that did not come out well are read once more and the better
     result is kept. on_update(state) is called with a dict:
@@ -162,23 +214,27 @@ def process(pdf: Path, out: Path, lang="auto", validate=True, on_update=None):
 
     st = _process(pdf, out, lang, validate, told)
     if again := _to_read_again(st):
-        pages_dir, first = out / "pages", out / "first-try"
-        shutil.rmtree(first, ignore_errors=True)
-        shutil.copytree(pages_dir, first / "pages")
+        pages_dir, first = out / "pages", Path(tempfile.mkdtemp(prefix=".first-try-", dir=out))
+        for f in _readings(pages_dir, pdf):
+            shutil.copy2(f, first)
         if st["dest"]:
             shutil.copy2(st["dest"], first / "result.pdf")
         for n in again:
             (pages_dir / f"{pdf.stem}_p{n}.json").unlink(missing_ok=True)
-        new = _process(pdf, out, lang, validate, told)
-        if _worth(new) > _worth(st):
-            new["read_again"] = again
-            st = new
-        else:
-            shutil.rmtree(pages_dir)
-            shutil.move(first / "pages", pages_dir)
-            if st["dest"]:
-                shutil.copy2(first / "result.pdf", st["dest"])
-        shutil.rmtree(first, ignore_errors=True)
+        try:
+            new = _process(pdf, out, lang, validate, told)
+            if _worth(new) > _worth(st):
+                new["read_again"] = again
+                st = new
+            else:
+                for f in _readings(pages_dir, pdf):
+                    f.unlink(missing_ok=True)
+                for f in _readings(first, pdf):
+                    shutil.copy2(f, pages_dir)
+                if st["dest"]:
+                    shutil.copy2(first / "result.pdf", st["dest"])
+        finally:
+            shutil.rmtree(first, ignore_errors=True)
     st["secs"] = time.time() - began
     cb(st)
     return st
@@ -235,11 +291,17 @@ def _process(pdf, out, lang, validate, on_update):
             push(st)
             _proofread(pdf, pages_dir, st)
             _look_at_tables(pdf, pages_dir, st)
+            _look_at_series(pdf, pages_dir, st)
+            _look_at_boxes(pdf, pages_dir, st)
+            _look_at_descriptions(pdf, pages_dir, st)
         reviewed = _review_headings(pdf, pages_dir, st)
         st["stage"] = "tagging"
         push(st)
         st["stats"] = tag.run(pdf, pages_dir, dest, lang)
         st["stats"]["headings_reviewed"] = reviewed
+        if marked := st["stats"].get("boxes_marked"):
+            st["notes"].append("heard as marked boxes, compare them with the page: " + "; ".join(f'page {p} "{t[:60]}"' for p, t in marked[:8])
+                               + (f" and {len(marked) - 8} more" if len(marked) > 8 else ""))
         if fonts := st["stats"]["fonts"]["look_alikes"]:
             st["notes"].append(stood_in(fonts))
         if turned := st["stats"].get("pages_turned"):
@@ -247,6 +309,12 @@ def _process(pdf, out, lang, validate, on_update):
         if unread := st["stats"].get("words_lost"):
             st["notes"].append("printed but not read aloud: " + "; ".join(f'page {p} "{t[:60]}"' for p, t in unread[:5])
                                + (f"; and {len(unread) - 5} more" if len(unread) > 5 else ""))
+        if left := st["stats"].get("descriptions_left"):
+            st["notes"].append("descriptions that came with the file, for pictures not found again: " + "; ".join(
+                f'page {p} "{t[:80]}"' for p, t in left[:5]) + (f"; and {len(left) - 5} more" if len(left) > 5 else ""))
+        if wrong := st["stats"].get("descriptions_wrong"):
+            st["notes"].append("descriptions that came with the file but describe something else than their picture, so a new one was written: " + "; ".join(
+                f'page {p} "{t[:80]}"' for p, t in wrong[:5]) + (f"; and {len(wrong) - 5} more" if len(wrong) > 5 else ""))
         if short := st["stats"].get("hidden_short_text"):
             st["notes"].append("left out as page decoration (fine for a header or logo): " + "; ".join(
                 f'page {p} "{t[:60]}{"..." if len(t) > 60 else ""}"' for p, t in short[:5])

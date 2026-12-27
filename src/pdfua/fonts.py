@@ -274,6 +274,28 @@ def _encoding(font: Any):
     return diffs, "mac_roman" if str(base) == "/MacRomanEncoding" else "cp1252"
 
 
+def _say_encoding(font: Any) -> None:
+    """A Type 1 font that names no encoding is read with the standard one, which a TrueType program put in its
+    place knows nothing of: its codes are written out."""
+    from fontTools.encodings.StandardEncoding import StandardEncoding
+    enc = font.get("/Encoding")
+    enc = enc.get_object() if hasattr(enc, "get_object") else enc
+    base = enc.get("/BaseEncoding") if hasattr(enc, "get") else enc
+    if str(base) in ("/WinAnsiEncoding", "/MacRomanEncoding"):
+        return
+    names = {c: n for c, n in enumerate(StandardEncoding) if n != ".notdef" and _drawn_as(c, {c: n}, "cp1252") != _drawn_as(c, {}, "cp1252")}
+    names.update(_encoding(font)[0])
+    out, last = ArrayObject(), None
+    for c in sorted(names):
+        if c - 1 != last:
+            out.append(NumberObject(c))
+        out.append(NameObject("/" + names[c]))
+        last = c
+    font[NameObject("/Encoding")] = DictionaryObject({
+        NameObject("/Type"): NameObject("/Encoding"), NameObject("/BaseEncoding"): NameObject("/WinAnsiEncoding"),
+        NameObject("/Differences"): out})
+
+
 def _drawn_as(code: int, diffs: dict[int, str], codec: str) -> str:
     """The character a simple font's code stands for: 222 is "\ufb01" in MacRoman and "\u00de" in WinAnsi."""
     from fontTools.agl import toUnicode
@@ -1363,6 +1385,8 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
                 detail_log.append({"base_font": base_font, "action": "left-unembedded", "reason": "symbol font"})
                 failed += 1
                 continue
+            if font_subtype in ("/Type1", "/MMType1") and not flags & 4 and not is_code39(base_font):
+                _say_encoding(font)
             if mode in ("installed", "substitute"):
                 hit = find_installed(base_font)
                 if hit is not None:
@@ -1439,6 +1463,10 @@ def embed_fonts_in_writer(writer: PdfWriter, used: dict[str, set[int]] | None = 
             font[NameObject("/FontDescriptor")] = writer._add_object(fd)
 
             fd[NameObject(ff_key)] = writer._add_object(stream)  # type: ignore[index]
+            if fd.get("/Flags") is None:
+                fd[NameObject("/Flags")] = NumberObject(32)
+            if ff_key == "/FontFile2" and font_subtype != "/TrueType":  # it is called what it now is
+                font[NameObject("/Subtype")] = NameObject("/TrueType")
 
             # Update /Widths array to match the substitute font's actual
             # glyph widths. Without this, veraPDF clause 7.21.5 fails

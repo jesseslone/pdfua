@@ -64,6 +64,10 @@ this one silent. Plain code refuses what the document disproves, such as a "miss
 running header. This is one more short call per page; `PDFUA_SECOND_LOOK=0` turns it off.
 A table read without any heads gets one more short call: is it a table, or a form, a list set in
 columns, or passages side by side? It is tagged as what it is.
+Lettered or numbered lines read as a list, each with text of its own under it, get a short call too: are
+they entries of a list, or the headings of sections? They become headings only when the model says so twice.
+Boxes that are only drawn before the lines of a list, as on a scanned form, get one too: which of them are
+marked? A listener hears it when two answers agree, and the run names the marked lines so you can compare them.
 
 In English documents, blanks printed as rows of underscores are read as "blank", unless a form field stands on them.
 
@@ -227,11 +231,13 @@ pdfua scan /shared/policies --backup /shared/policies-originals
 pdfua restore /shared/policies --backup /shared/policies-originals          # undo
 ```
 
-checks every PDF under the folder. No other options are needed for a good result: files that already
-pass are left alone, untagged ones are tagged, and tagged files have their own tags repaired. Where
-that is not enough (they still fail, leave text unread, or have no usable headings) the file is tagged
-afresh, if that gives a better one. `--keep-tags` never replaces a file's own tags; `--retag-tagged`
-always does. A page that was not read well is read once more before a file is given up. A new file replaces the original only if it passes veraPDF,
+checks every PDF under the folder. No other options are needed for a good result. Files that already
+pass are left alone; the report says so when their headings look wrong. Every other file is tagged from
+what its pages show, also when it came with tags: most programs that export tags get headings, tables
+used for layout and page blocks wrong. Picture descriptions that came with a file are carried over
+where the picture can be matched and the description fits it; the report lists the others. If the new
+tags do not give a good file, the file's own tags are repaired instead. `--keep-tags` only ever repairs
+a file's own tags. A page that was not read well is read once more before a file is given up. A new file replaces the original only if it passes veraPDF,
 at least 90% of its text was tagged (`--min-tagged`) and nothing was flagged; signed and
 restricted files are left alone; the original is copied to the backup
 folder first, under the same relative path, and the swap is a single rename. Progress is kept in

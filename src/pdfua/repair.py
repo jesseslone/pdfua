@@ -366,6 +366,7 @@ def tag_quality(pdf, texts, rm):
     """What veraPDF does not see in tags kept as they were. Returns warnings in plain words."""
     pidx = {p.objgen: i for i, p in enumerate(pdf.pages)}
     total = in_heads = long_heads = heads = 0
+    levels = set()
     for e, par in _walk(pdf.Root.StructTreeRoot):
         own = Dictionary(K=Array([k for k in _kids(e) if not (isinstance(k, Dictionary) and "/S" in k)]),
                          **({"Pg": e.Pg} if "/Pg" in e else {}))
@@ -375,11 +376,14 @@ def tag_quality(pdf, texts, rm):
             heads += n > 0
             in_heads += n
             long_heads += n > 200
+            levels.add(_std(e, rm)) if n else None
     out = []
     if total > 400 and not heads:
         out.append("its tags have no headings, so a reader cannot jump between sections")
     if long_heads >= 3 or total > 1000 and in_heads > 0.4 * total:
         out.append(f"{in_heads / max(total, 1):.0%} of its text is tagged as headings ({long_heads} of them whole paragraphs)")
+    if heads > 4 and len(levels) == 1 and levels != {"H"}:
+        out.append(f"all of its {heads} headings are on one level")
     return out, heads
 
 
@@ -600,7 +604,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
     src, out = Path(src), Path(out)
     from . import pdfpage, readback
     from .fonts import embed_fonts, look_alikes, not_embedded
-    from .tag import annot_labels, better_labels, redraw_dingbat_checks, complete_tounicode, complete_tounicode_cid, fix_font_dicts, \
+    from .tag import annot_labels, better_labels, redraw_dingbat_checks, complete_tounicode, complete_tounicode_cid, name_symbols, fix_font_dicts, \
         fix_filespecs, fix_hidden_ocr_fonts
 
     stats = {}
@@ -764,7 +768,7 @@ def repair(src, out, lang="auto", vlm=True, min_tagged=0.5):
             mi.Suspects = False
 
         stats["checkmarks_redrawn"] = redraw_dingbat_checks(pdf)
-        stats["tounicode_completed"] = complete_tounicode(pdf) + complete_tounicode_cid(pdf)
+        stats["tounicode_completed"] = complete_tounicode(pdf) + complete_tounicode_cid(pdf) + name_symbols(pdf)
         fix_font_dicts(pdf)
         stats["hidden_ocr_fonts_fixed"] = fix_hidden_ocr_fonts(pdf)
         stats["attachment_names_added"] = fix_filespecs(pdf)

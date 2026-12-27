@@ -36,6 +36,14 @@ def _remove(text, title):
 
 def load(content: str):
     """Return (doc_title or None, elements or None)."""
+    title, els = _load(content)
+    for e in els or []:  # a cell left empty is null in the reply, and is not the word "None"
+        if isinstance(e, dict) and isinstance(e.get("rows"), list):
+            e["rows"] = [["" if c is None else c for c in r] if isinstance(r, list) else "" if r is None else r for r in e["rows"]]
+    return title, els
+
+
+def _load(content: str):
     s = content.strip()
     try:
         o = json.loads(s[s.find("{"): s.rfind("}") + 1])
@@ -77,6 +85,31 @@ def _rows(e):
     return [r if isinstance(r, list) else [r] for r in (e.get("rows") or [])]
 
 
+def _boxes(rows):
+    """[(row, column, is a title)] in reading order for a grid of boxes, as in a newsletter: rows of titles taking turns
+    with rows of passages, two times or more, or one column of them. None for anything that may be a table."""
+    said = [["" if c is None else str(c).strip() for c in r] for r in rows]
+    used = sorted({j for r in said for j, c in enumerate(r) if c})
+
+    def title(c):
+        return 1 <= len(c.split()) <= 9 and not re.search(r"[.,;]$|^[\d$€£.,% -]+$", c)
+
+    def passage(c):
+        return len(c.split()) >= 25
+    if len(used) == 1:
+        col = [r[used[0]] if used[0] < len(r) else "" for r in said]
+        heads = [i for i, c in enumerate(col) if title(c) and i + 1 < len(col) and passage(col[i + 1])]
+        if len(heads) >= 2 and heads[0] == 0 and sum(map(passage, col)) >= len(col) / 2 - 0.5:
+            return [(i, used[0], i in heads) for i, c in enumerate(col) if c]
+        return None
+    pairs = list(zip(said[::2], said[1::2]))
+    if len(used) < 2 or len(pairs) < 2 or len(said) % 2:
+        return None
+    if not all(all(title(c) for c in a if c) and any(a) and all(passage(c) for c in b if c) and any(b) for a, b in pairs):
+        return None
+    return [(2 * i + k, j, k == 0) for i, (a, b) in enumerate(pairs) for j in used for k, x in enumerate((a, b)) if j < len(x) and x[j]]
+
+
 def repair(doc_title, els):
     """Structural repairs for known model quirks, before title/heading clean-up."""
     out = []
@@ -84,6 +117,15 @@ def repair(doc_title, els):
     for e in els:
         if e.get("role") == "Table":
             rows = _rows(e)
+            if boxes := _boxes(e.get("rows") if isinstance(e.get("rows"), list) and all(isinstance(r, list) for r in e["rows"]) else []):
+                b = e.get("bbox") if isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4 else None
+                above = next((int(x["role"][1]) for x in reversed(out) if re.fullmatch(r"H[1-6]", str(x.get("role")))), 1)
+                nc, tall = max(map(len, rows)), [max([len(str(c or "").split()) for c in r] + [8]) for r in rows]
+                for i, j, head in boxes:
+                    place = b and [round(b[0] + (b[2] - b[0]) * j / nc), round(b[1] + (b[3] - b[1]) * sum(tall[:i]) / sum(tall)),
+                                   round(b[0] + (b[2] - b[0]) * (j + 1) / nc), round(b[1] + (b[3] - b[1]) * sum(tall[:i + 1]) / sum(tall))]
+                    out.append({"role": f"H{min(6, above + 1)}" if head else "P", "text": str(e["rows"][i][j]), "bbox": place})
+                continue
             # a title block drawn as a grid is not a data table: flatten it into one P per cell
             if tt and any(_loose_in(tt, _t(c)) for r in rows for c in r) and len(rows) <= 8:
                 b = e.get("bbox") if isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4 else None
@@ -177,6 +219,9 @@ def clean(doc_title, els):
                 # one_title() later drops it on pages where it only repeats a running header.
                 # A title that is nowhere on this page is remembered from another one: not added
                 if not any(_contains(_t(e.get("text")), tt) or _f1(tt, _t(e.get("text"))) >= 0.6 for e in els):
+                    own = [e for e in els if e.get("_was") == "H1"]
+                    if len(own) == 1:  # and what the page has for a title is a heading; see headings.part_titles
+                        own[0].update(role="H2", _part=True)
                     return _first_continues(els)
                 k = next((i for i, e in enumerate(els) if str(e.get("role")) in ("H2", "H3", "LI")), len(els))
                 els.insert(k, title_el)
@@ -398,6 +443,29 @@ def same_kind_levels(pages):
         best = max(dict.fromkeys(levels), key=lambda lv: (levels.count(lv), -lv))
         for e in es:
             e["role"] = f"H{best}"
+    return pages
+
+
+def two_line_heads(pages):
+    """"Article I" with "NAME" right below it, read as two headings and set alike, is one heading."""
+    def box(e):
+        b = e.get("bbox")
+        return b if isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b) else None
+    for els in pages:
+        k = 0
+        while k + 1 < len(els):
+            a, b = els[k], els[k + 1]
+            t, (p, q) = str(a.get("text") or "").strip(), (box(a), box(b))
+            m = KIND.match(t)
+            if m and not re.sub(r"[\W_]", "", t[m.end():]) and re.fullmatch(r"H[1-6]", str(a.get("role"))) \
+                    and b.get("role") in (a["role"], f"H{int(a['role'][1]) + 1}") \
+                    and p and q and str(b.get("text") or "").strip() and not KIND.match(str(b["text"])):
+                high, low = p[3] - p[1], q[3] - q[1]
+                if q[1] >= p[1] + high / 2 and q[1] - p[3] <= 0.8 * high and low <= 1.4 * high and high <= 1.4 * low:
+                    a["text"] = f"{t} {str(b['text']).strip()}"
+                    a["bbox"] = [min(p[0], q[0]), p[1], max(p[2], q[2]), q[3]]
+                    del els[k + 1]
+            k += 1
     return pages
 
 

@@ -7,7 +7,7 @@ import pikepdf
 import pytest
 from pikepdf import Array, Dictionary, Name
 
-from pdfua import jobs, readback, repair, run_vlm
+from pdfua import jobs, listen, readback, repair, run_vlm
 
 OLD_XMP = b"""<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>
 <rdf:Description about='' xmlns:pdf='http://ns.adobe.com/pdf/1.3/' pdf:Producer='Acrobat Distiller 5.0 (Windows)'/>
@@ -85,6 +85,34 @@ def test_boxes_of_wingdings_2_are_read_as_boxes(process):
     out = process(pdf, {"role": "P", "text": "\u2610 Right thumb", "bbox": [110, 75, 600, 100]}, {"role": "P", "text": "\u2611 Left thumb", "bbox": [110, 110, 600, 135]})
     said = " ".join(i["text"] or "" for i in readback.walk(out))
     assert "\u2610" in said and "\u2611" in said
+
+
+def _says_nothing(two_bytes):
+    """The same font as word processors embed it: a table is there, and gives each mark a private code no reader knows."""
+    def make(pdf):
+        font = _wingdings2(pdf)
+        codes = b"<0001> <F0A3>\n<0002> <F052>\n" if two_bytes else b"<A3> <F0A3>\n<52> <F052>\n"
+        table = pdf.make_stream(b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def /CMapType 2 def\n1 begincodespacerange\n"
+                                + (b"<0000> <FFFF>" if two_bytes else b"<00> <FF>") + b"\nendcodespacerange\n2 beginbfchar\n" + codes
+                                + b"endbfchar\nendcmap end end")
+        if not two_bytes:
+            font.ToUnicode = table
+            return font
+        kid = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.CIDFontType2, BaseFont=font.BaseFont, DW=800, CIDToGIDMap=Name.Identity,
+                                           CIDSystemInfo=Dictionary(Registry=b"Adobe", Ordering=b"Identity", Supplement=0), FontDescriptor=font.FontDescriptor))
+        return Dictionary(Type=Name.Font, Subtype=Name.Type0, BaseFont=font.BaseFont, Encoding=Name("/Identity-H"), DescendantFonts=Array([kid]), ToUnicode=table)
+    return make
+
+
+@pytest.mark.parametrize("two_bytes", [True, False])
+def test_boxes_with_a_private_code_are_read_as_boxes(process, two_bytes):
+    a, b = (b"0001", b"0002") if two_bytes else (b"A3", b"52")
+    pdf = _page(b"BT /F2 12 Tf 72 717 Td <" + a + b"> Tj /F1 12 Tf 16 0 Td (Right thumb) Tj ET BT /F2 12 Tf 72 690 Td <" + b + b"> Tj /F1 12 Tf 16 0 Td (Left thumb) Tj ET",
+                F2=_says_nothing(two_bytes))
+    out = process(pdf, {"role": "LI", "label": "\u2610", "text": "Right thumb", "bbox": [110, 75, 600, 100]},
+                  {"role": "LI", "label": "\u2611", "text": "Left thumb", "bbox": [110, 110, 600, 135]})
+    said = "\n".join(listen.listen(out)["lines"])
+    assert "\u2610 Right thumb" in said and "\u2611 Left thumb" in said and "\uf0a3" not in said
 
 
 def test_a_line_that_opens_with_a_long_blank_is_read(process):
