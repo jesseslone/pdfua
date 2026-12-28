@@ -117,17 +117,22 @@ def modern_metadata(pdf):
         m.write(new)
 
 
+def _unlabelled(t) -> str:
+    """A title as printed in a form's box ("TITLE: Clothing for Visitors") without the name of the box."""
+    return re.sub(r"^(title|subject)\s*:\s*(?=\S.{2})", "", t, flags=re.I)
+
+
 def pick_title(pages, text_of, meta="", stem=""):
     """H1, else the file's Title, else the first heading, else the first short text on page 1."""
     els = [e for page in pages for e in page]
     t = next((text_of(e) for e in els if e.get("role") == "H1" and text_of(e).strip()), "")
     if t:
-        return " ".join(t.split())[:200]
+        return _unlabelled(" ".join(t.split()))[:200]
     if meta:
         return meta[:200]
     t = next((text_of(e) for e in els if re.fullmatch(r"H[2-6]?", str(e.get("role") or "")) and text_of(e).strip()), "")
     if t:
-        return " ".join(t.split())[:200]
+        return _unlabelled(" ".join(t.split()))[:200]
     for e in pages[0] if pages else []:
         t = " ".join(text_of(e).split())
         if e.get("role") in ("P", "Title", "Caption") and 3 <= len(t) <= 120:

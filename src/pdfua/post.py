@@ -189,8 +189,10 @@ def clean(doc_title, els):
     if doc_title:
         tt = _t(re.sub(r"^(subject|title|memo title)\s*:\s*", "", str(doc_title), flags=re.I))
         best, bs = None, 0.0
+        # "III. Spray Administration:" of a document of that name is its third section, not its title, with its text or without
+        named = [e for e in els if e.get("role") == "LI" and re.fullmatch(r"\(?([A-Za-z]{1,5}|\d{1,3})[.)]", str(e.get("label") or "").strip())]
         for e in els:
-            if str(e.get("role")).lower() == "artifact":
+            if str(e.get("role")).lower() == "artifact" or any(e is x for x in named):
                 continue
             s = _f1(tt, _t(re.sub(r"^\s*(subject|title|memo title)\s*:\s*", "", str(e.get("text") or ""), flags=re.I))) + (0.01 if e.get("role") == "H1" else 0)
             if s > bs:
@@ -206,7 +208,7 @@ def clean(doc_title, els):
             host = None
             for e in els:
                 et = _t(e.get("text"))
-                if str(e.get("role")).lower() != "artifact" and _contains(et, tt):
+                if str(e.get("role")).lower() != "artifact" and _contains(et, tt) and not any(e is x for x in named):
                     host = e
                     break
             title_el = {"role": "H1", "_inserted": True, "text": re.sub(r"^(subject|title|memo title)\s*:\s*", "", str(doc_title), flags=re.I)}
@@ -218,7 +220,7 @@ def clean(doc_title, els):
                 # not transcribed as content (e.g. the title block was marked Artifact): add it;
                 # one_title() later drops it on pages where it only repeats a running header.
                 # A title that is nowhere on this page is remembered from another one: not added
-                if not any(_contains(_t(e.get("text")), tt) or _f1(tt, _t(e.get("text"))) >= 0.6 for e in els):
+                if not any(_contains(_t(e.get("text")), tt) or _f1(tt, _t(e.get("text"))) >= 0.6 for e in els if not any(e is x for x in named)):
                     own = [e for e in els if e.get("_was") == "H1"]
                     if len(own) == 1:  # and what the page has for a title is a heading; see headings.part_titles
                         own[0].update(role="H2", _part=True)

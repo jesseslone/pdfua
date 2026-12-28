@@ -47,6 +47,7 @@ IMPROVED = [
     ("0.3.7", "files tagged side by side no longer lose each other's readings when one of them is read a second time", lambda r: r.get("command") == "tag"),
     ("0.3.7", "boxes and bullets set in Wingdings are heard as what they are; which boxes are marked is heard on scans too", lambda r: True),
     ("0.3.7", "heading levels follow numbering and print size more closely; lettered and numbered section headings are no longer read as a list", lambda r: True),
+    ("0.3.8", "headings that were read as plain text are found by their print; sections printed alike stay on one level; numbered sections read with their text are headings; like words side by side are not swapped; words printed without a space stay in their line; a title of several lines is one; a folded leaflet is read from its cover, then panel by panel; items on a page that opens in the middle of a section stay below it; pictures left without a description get one; of a logo only whose it is is said", lambda r: True),
 ]
 
 

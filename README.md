@@ -66,6 +66,7 @@ A table read without any heads gets one more short call: is it a table, or a for
 columns, or passages side by side? It is tagged as what it is.
 Lettered or numbered lines read as a list, each with text of its own under it, get a short call too: are
 they entries of a list, or the headings of sections? They become headings only when the model says so twice.
+So do short lines of text printed like the headings of the document.
 Boxes that are only drawn before the lines of a list, as on a scanned form, get one too: which of them are
 marked? A listener hears it when two answers agree, and the run names the marked lines so you can compare them.
 
@@ -326,6 +327,8 @@ before it as context. `PDFUA_VLM_CONCURRENCY` speeds up many documents at once, 
 - `pdfpage.py`: reads pages (words, positions, rendering) with PDFium.
 - `fonts.py`: font embedding.
 - `proofread.py`: the second look at reading order and silent text before tagging.
+- `leaflet.py`: folded leaflets: the model finds the cover, and each panel is read to its end.
+- `describe.py`: asks about pictures the reading left without a description.
 - `review.py`: the second reading: small questions, checks in code, and a second look at each flag.
 - `outdated.py`: which finished files a newer version improves, and redoing them.
 - `repair.py`: fixes an already-tagged file in place of re-tagging it.

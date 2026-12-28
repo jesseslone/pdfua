@@ -37,7 +37,7 @@ from .pdfpage import Matrix, Point, Rect
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, String
 
-from . import blanks, everyword, headings, ownalt, post, strayspace, tables, ticks
+from . import blanks, describe, everyword, headings, leaflet, ownalt, post, strayspace, tables, ticks
 
 FONT = next((p for p in [Path.home() / "Library/Fonts/LiberationSans-Regular.ttf",
                          Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
@@ -83,18 +83,32 @@ def load_pages(pdf: Path, runs: Path, n: int, reviewed: bool = True, proofed: bo
     post.two_line_heads(pages)
     post.label_then_title(pages)  # after footnotes: a footnote between label and title is a Note by now
     _told.proofread = proofread.apply(pdf, runs, pages) if proofed else []
+    if proofed:
+        leaflet.apply(pdf, runs, pages)
     _told.tables_seen = tables.apply(pdf, runs, pages) if proofed else []
     _told.boxes_marked = ticks.apply(pdf, runs, pages) if proofed else []
+    if proofed:
+        describe.apply(pdf, runs, pages)
+    describe.short(pages)
+    headings.title_block(pages, pdf)
     headings.part_titles(pages, pdf)
+    said = headings._series_said(pdf, runs) if proofed else None
+    headings.sentences_in_series(pages)
     headings.split_sections(pages, pdf)
-    headings.one_series(pages, headings._series_said(pdf, runs) if proofed else None)  # before the review, which sees what it finds
+    headings.one_series(pages, said)  # before the review, which sees what it finds
+    if headings.split_sections(pages, pdf):  # items read with their text, in a series only now known to be of sections
+        headings.one_series(pages, said)
+    if proofed:
+        headings.alike(pages, pdf, runs)
     _told.headings_changed = headings.apply(pdf, runs, pages) if reviewed else 0
     if reviewed:
         _told.headings_changed += post.missing_outline(pages)
         _told.headings_changed += headings.among_items(pages, pdf)
+        _told.headings_changed += headings.below_sections(pages, pdf)
         _told.headings_changed += headings.by_print(pages, pdf, down=not headings.reviewed(pdf, runs))
         if not headings.reviewed(pdf, runs):
             _told.headings_changed += headings.sentences(pages, pdf)
+        _told.headings_changed += headings.repeated(pages)
     return pages
 
 
@@ -1035,6 +1049,13 @@ class Assigner:
                 if _norm(t):
                     seq.append(_norm(t))
                     owner.append(i)
+        # Words printed without a space between them ("III.Review", "OurGoverning") are two to the model: cut, or they
+        # match nothing and fall to the line below
+        known, every, cut = set(seq), range(len(seq)), []
+        for w in words:
+            js = _run_of(_norm(w[4]), seq, every) if len(_norm(w[4])) >= 4 and _norm(w[4]) not in known else None
+            cut += js and _cut_word(page, w, [seq[j] for j in js]) or [w]
+        words = cut
         ws = [_norm(w[4]) for w in words]
         # A drop cap ("T" set large beside "his year...") is a separate word in the PDF but one
         # word ("This") to the model: align the joined form, then give the cap its word's place.
@@ -1224,6 +1245,18 @@ class Assigner:
                     used[int(tok[k])] = False
                     lab[k], tok[k], used[j] = i, j, True
         claim()  # a word that moved leaves its place to its like ("(907)" of the next column)
+        # two like words, each in the box of the other's element and outside its own, trade places
+        alike = {}
+        for k in range(len(words)):
+            if lab[k] in boxes and tok[k] is not None and tok[k] == int(tok[k]) and not inside(k, lab[k]):
+                alike.setdefault(ws[k], []).append(k)
+        for ks in alike.values():
+            while ks:
+                a = ks.pop()
+                b = next((b for b in ks if lab[a] != lab[b] and inside(a, lab[b]) and inside(b, lab[a])), None)
+                if b is not None:
+                    ks.remove(b)
+                    lab[a], tok[a], lab[b], tok[b] = lab[b], tok[b], lab[a], tok[a]
         # a word drawn twice in one place (a shadow, a heavier look) belongs where its twin does
         twins = {}
         for k, w in enumerate(words):

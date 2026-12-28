@@ -120,6 +120,18 @@ def _look_at_tables(pdf, pages_dir, st):
         st["notes"].append(f"the tables were not looked at again ({type(e).__name__})")
 
 
+def _look_at_folds(pdf, pages_dir, st):
+    """Which panel of a folded leaflet is its cover, to be read first. The file is still tagged if this fails."""
+    from . import leaflet, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = leaflet.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"whether {_page_list(missed)} is a folded leaflet, to be read from its cover, was not asked: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - it is read in the order it was given
+        st["notes"].append(f"whether this is a folded leaflet, to be read from its cover, was not asked ({type(e).__name__})")
+
+
 def _look_at_series(pdf, pages_dir, st):
     """Whether lettered or numbered lines read as a list are the headings of sections. The file is still tagged if this fails."""
     from . import headings, pdfpage, tag
@@ -130,6 +142,18 @@ def _look_at_series(pdf, pages_dir, st):
             st["notes"].append(f"whether lettered or numbered lines on {_page_list(missed)} are headings was not asked: the model gave no answer")
     except Exception as e:  # noqa: BLE001 - they stay a list
         st["notes"].append(f"whether lettered or numbered lines are headings was not asked ({type(e).__name__})")
+
+
+def _look_at_alike(pdf, pages_dir, st):
+    """Whether lines printed like the headings are headings that were read as text. The file is still tagged if this fails."""
+    from . import headings, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = headings.look_at_alike(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"whether lines printed like headings on {_page_list(missed)} are headings was not asked: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - they stay text
+        st["notes"].append(f"whether lines printed like headings are headings was not asked ({type(e).__name__})")
 
 
 def _look_at_boxes(pdf, pages_dir, st):
@@ -156,6 +180,18 @@ def _look_at_descriptions(pdf, pages_dir, st):
                                "the model gave no answer")
     except Exception as e:  # noqa: BLE001 - the descriptions stand
         st["notes"].append(f"the picture descriptions that came with the file were not compared with the pictures ({type(e).__name__})")
+
+
+def _look_at_undescribed(pdf, pages_dir, st):
+    """Describe the pictures the reading said nothing about. The file is still tagged if this fails."""
+    from . import describe, pdfpage, tag
+    try:
+        with pdfpage.open_pdf(pdf) as d:
+            missed = describe.look(pdf, pages_dir, tag.load_pages(pdf, pages_dir, len(d), reviewed=False), d)
+        if missed:
+            st["notes"].append(f"pictures have no description on {_page_list(missed)}: the model gave no answer")
+    except Exception as e:  # noqa: BLE001 - they are heard as "Figure"
+        st["notes"].append(f"pictures without a description were not asked about ({type(e).__name__})")
 
 
 def _review_headings(pdf, pages_dir, st):
@@ -197,7 +233,7 @@ def _worth(st) -> tuple:
 
 def _readings(folder: Path, pdf: Path) -> list:
     """What was saved for this file. The folder also has the readings of files that are worked on at the same time."""
-    mine = re.compile(re.escape(pdf.stem) + r"_(p\d+|look|tables|series|ticks|alts|headings)\.json")
+    mine = re.compile(re.escape(pdf.stem) + r"_(p\d+|look|leaflet|tables|series|alike|ticks|alts|described|headings)\.json")
     return [f for f in folder.iterdir() if mine.fullmatch(f.name)]
 
 
@@ -290,10 +326,13 @@ def _process(pdf, out, lang, validate, on_update):
             st["stage"] = "checking"
             push(st)
             _proofread(pdf, pages_dir, st)
+            _look_at_folds(pdf, pages_dir, st)
             _look_at_tables(pdf, pages_dir, st)
             _look_at_series(pdf, pages_dir, st)
+            _look_at_alike(pdf, pages_dir, st)
             _look_at_boxes(pdf, pages_dir, st)
             _look_at_descriptions(pdf, pages_dir, st)
+            _look_at_undescribed(pdf, pages_dir, st)
         reviewed = _review_headings(pdf, pages_dir, st)
         st["stage"] = "tagging"
         push(st)

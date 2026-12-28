@@ -113,19 +113,22 @@ def _image(png) -> dict:
     return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
 
 
-def _ask(page, r, alt):
+def cut(page, r) -> bytes:
+    """What stands in r on the page, as a PNG."""
     from PIL import Image
-
-    from . import run_vlm
-    whole = page.png(dpi=100)
     img = Image.open(io.BytesIO(page.png(dpi=150)))
     sc = img.width / page.rect.width
-    cut = img.crop((max(0, int(r.x0 * sc) - 6), max(0, int(r.y0 * sc) - 6), min(img.width, int(r.x1 * sc) + 6), min(img.height, int(r.y1 * sc) + 6)))
+    part = img.crop((max(0, int(r.x0 * sc) - 6), max(0, int(r.y0 * sc) - 6), min(img.width, int(r.x1 * sc) + 6), min(img.height, int(r.y1 * sc) + 6)))
     buf = io.BytesIO()
-    cut.save(buf, format="PNG")
-    said = []
+    part.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _ask(page, r, alt):
+    from . import run_vlm
+    whole, part, said = page.png(dpi=100), cut(page, r), []
     for _ in range(3):
-        reply, _usage = run_vlm.call([_image(whole), _image(buf.getvalue()), {"type": "text", "text": PROMPT.format(alt=alt)}])
+        reply, _usage = run_vlm.call([_image(whole), _image(part), {"type": "text", "text": PROMPT.format(alt=alt)}])
         if got := re.findall(r'"fits"\s*:\s*"(yes|partly|no)"', reply or ""):
             if got[-1] != "no":
                 return True
